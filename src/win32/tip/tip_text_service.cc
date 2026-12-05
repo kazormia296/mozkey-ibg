@@ -2694,7 +2694,9 @@ class TipTextServiceImpl
       const bool secure_input =
           thread_context->GetInputModeManager()->IsPasswordInputScope();
       if (is_pin_callback) {
-        return commands::IsRendererCallbackGenerationCurrent(
+        return callback_token != 0 &&
+               callback_token == current_provenance.token &&
+               commands::IsRendererCallbackGenerationCurrent(
             current_provenance, current_focus_epoch, current_focus_revision,
             secure_input, renderer_callback_output_generation_);
       }
@@ -2743,11 +2745,12 @@ class TipTextServiceImpl
                                     /*output_generation=*/0);
     }
     if (is_pin_callback) {
-      // The fingerprint fills both message fields; focus/output generations
-      // bind it to one unique candidate in the current snapshot.
+      // The fingerprint includes the active token and fills both message
+      // fields; focus/output generations bind it to the current snapshot.
       TipEditSession::OnRendererPinCallbackAsync(
           this, context.get(), static_cast<uint32_t>(wparam),
-          static_cast<uint32_t>(lparam), renderer_domain.focus_epoch,
+          static_cast<uint32_t>(lparam), expected_provenance.token,
+          renderer_domain.focus_epoch,
           renderer_domain.focus_revision,
           expected_provenance.output_generation);
     } else {

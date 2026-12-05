@@ -301,7 +301,15 @@ class ProductIdentityContractTest(unittest.TestCase):
         self.assertNotIn('"/mozkey-zenz"', socket_path)
 
         identity_doc = read("docs/mozkey_ibg_product_identity.md")
-        self.assertIn("AppData/LocalLow/Mozkey IbG/zenz_feedback.tsv", identity_doc)
+        self.assertIn("%USERPROFILE%/AppData/LocalLow/Mozkey IbG", identity_doc)
+        self.assertIn(
+            r"%USERPROFILE%\AppData\LocalLow\Mozkey IbG\zenz_feedback.tsv",
+            identity_doc,
+        )
+        self.assertIn(
+            r"%USERPROFILE%\AppData\LocalLow\MozkeyIbG\zenz_feedback.tsv",
+            identity_doc,
+        )
         self.assertIn("~/.mozkey-ibg_zenz_scorer_pipe", identity_doc)
         self.assertIn("$XDG_RUNTIME_DIR/mozkey-ibg-zenz", identity_doc)
 
@@ -327,6 +335,10 @@ class ProductIdentityContractTest(unittest.TestCase):
         )
         self.assertIn(
             'L"mozkeyibg.renderer.submit.message"', read("src/base/const.h")
+        )
+        self.assertIn(
+            'L"mozkeyibg.renderer.pin.message"',
+            read("src/renderer/pin_callback_token.h"),
         )
         config_dialog = read("src/gui/config_dialog/config_dialog.cc")
         self.assertNotIn("Software\\\\Mozkey\\\\", config_dialog)

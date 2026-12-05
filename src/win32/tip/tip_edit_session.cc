@@ -1801,6 +1801,7 @@ bool TipEditSession::OnRendererCallbackAsync(TipTextService* text_service,
 bool TipEditSession::OnRendererPinCallbackAsync(
     TipTextService* text_service, ITfContext* context,
     uint32_t callback_wparam, uint32_t callback_lparam,
+    uint64_t renderer_callback_token,
     uint64_t renderer_focus_epoch, int32_t renderer_focus_revision,
     uint64_t output_generation) {
   const TsfFocusSnapshot renderer_domain = {
@@ -1826,7 +1827,7 @@ bool TipEditSession::OnRendererPinCallbackAsync(
   const renderer::PinCallbackMessage payload = {callback_wparam,
                                                 callback_lparam};
   const auto* matched = renderer::FindUniquePinCallbackCandidate(
-      snapshot.candidate_window(), payload);
+      snapshot.candidate_window(), payload, renderer_callback_token);
   if (matched == nullptr) {
     return false;
   }

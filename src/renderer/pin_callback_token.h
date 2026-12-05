@@ -17,8 +17,10 @@ inline constexpr wchar_t kPinCallbackMessageName[] =
 // transport (command type, candidate ID) via WPARAM/LPARAM. Pin callbacks must
 // also disambiguate the reading and candidate value without placing user text
 // in the Windows message. Use the lower 56 bits of a deterministic FNV-1a
-// fingerprint over type, ID, reading and value. This is a stale-state guard,
-// NOT a cryptographic authentication token or a security boundary.
+// fingerprint over the renderer callback token, type, ID, reading and value.
+// This checks token possession and a match with the visible snapshot. It is
+// not a cryptographic MAC and has the same token-possession strength as the
+// other renderer callbacks.
 //
 // Layout, on both 32- and 64-bit Windows:
 //   WPARAM low 8 bits: command type (32 or 33)
@@ -30,10 +32,10 @@ struct PinCallbackMessage {
   uint32_t lparam = 0;
 };
 
-inline uint64_t ComputePinCallbackFingerprint(uint32_t command_type,
-                                              int32_t candidate_id,
-                                              std::string_view reading,
-                                              std::string_view value) {
+inline uint64_t ComputePinCallbackFingerprint(
+    uint64_t renderer_callback_token, uint32_t command_type,
+    int32_t candidate_id, std::string_view reading,
+    std::string_view value) {
   uint64_t hash = 14695981039346656037ULL;
   const auto append_byte = [&hash](uint8_t byte) {
     hash ^= byte;
@@ -44,12 +46,18 @@ inline uint64_t ComputePinCallbackFingerprint(uint32_t command_type,
       append_byte(static_cast<uint8_t>(v >> shift));
     }
   };
+  const auto append_u64 = [&append_byte](uint64_t v) {
+    for (int shift = 0; shift < 64; shift += 8) {
+      append_byte(static_cast<uint8_t>(v >> shift));
+    }
+  };
   const auto append_text = [&append_byte, &append_u32](std::string_view text) {
     append_u32(static_cast<uint32_t>(text.size()));
     for (unsigned char byte : text) {
       append_byte(byte);
     }
   };
+  append_u64(renderer_callback_token);
   append_u32(command_type);
   append_u32(static_cast<uint32_t>(candidate_id));
   append_text(reading);
@@ -57,12 +65,12 @@ inline uint64_t ComputePinCallbackFingerprint(uint32_t command_type,
   return hash & 0x00FFFFFFFFFFFFFFULL;
 }
 
-inline PinCallbackMessage PackPinCallback(uint32_t command_type,
-                                          int32_t candidate_id,
-                                          std::string_view reading,
-                                          std::string_view value) {
+inline PinCallbackMessage PackPinCallback(
+    uint64_t renderer_callback_token, uint32_t command_type,
+    int32_t candidate_id, std::string_view reading,
+    std::string_view value) {
   const uint64_t fingerprint = ComputePinCallbackFingerprint(
-      command_type, candidate_id, reading, value);
+      renderer_callback_token, command_type, candidate_id, reading, value);
   return {
       static_cast<uint32_t>((fingerprint & 0xFFFFFFULL) << 8) |
           (command_type & 0xFFU),
@@ -71,22 +79,28 @@ inline PinCallbackMessage PackPinCallback(uint32_t command_type,
 }
 
 inline bool MatchesPinCallback(const PinCallbackMessage& encoded,
+                               uint64_t renderer_callback_token,
                                uint32_t command_type, int32_t candidate_id,
                                std::string_view reading,
                                std::string_view value) {
-  if ((encoded.wparam & 0xFFU) != command_type) {
+  if (renderer_callback_token == 0 ||
+      (encoded.wparam & 0xFFU) != command_type) {
     return false;
   }
   const uint64_t transported_fingerprint =
       (static_cast<uint64_t>(encoded.lparam) << 24) |
       (static_cast<uint64_t>(encoded.wparam) >> 8);
   return transported_fingerprint == ComputePinCallbackFingerprint(
-      command_type, candidate_id, reading, value);
+      renderer_callback_token, command_type, candidate_id, reading, value);
 }
 
 inline const commands::CandidateWindow::Candidate*
 FindUniquePinCallbackCandidate(const commands::CandidateWindow& window,
-                               const PinCallbackMessage& encoded) {
+                               const PinCallbackMessage& encoded,
+                               uint64_t renderer_callback_token) {
+  if (renderer_callback_token == 0) {
+    return nullptr;
+  }
   const auto type = static_cast<commands::SessionCommand::CommandType>(
       encoded.wparam & 0xFFU);
   const bool unpin =
@@ -101,7 +115,8 @@ FindUniquePinCallbackCandidate(const commands::CandidateWindow& window,
   for (const auto& candidate : window.candidate()) {
     if (!candidate.has_id() || candidate.value().empty() ||
         candidate.pinned() != unpin ||
-        !MatchesPinCallback(encoded, static_cast<uint32_t>(type),
+        !MatchesPinCallback(encoded, renderer_callback_token,
+                            static_cast<uint32_t>(type),
                             candidate.id(),
                             window.pin_reading(), candidate.value())) {
       continue;

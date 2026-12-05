@@ -165,6 +165,7 @@ class RendererServerSendCommand : public client::SendCommandInterface {
       // reconstruct user text from its last visible candidate snapshot and
       // accept it only when the snapshot fingerprint matches this callback.
       const PinCallbackMessage packed = PackPinCallback(
+          command.renderer_callback_token(),
           static_cast<uint32_t>(command.type()), command.id(),
           command.pin_reading(), command.text());
       wparam = static_cast<WPARAM>(packed.wparam);

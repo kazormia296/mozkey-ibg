@@ -78,6 +78,7 @@ class InProcessRendererSendCommand final
         return false;
       }
       const renderer::PinCallbackMessage packed = renderer::PackPinCallback(
+          command.renderer_callback_token(),
           static_cast<uint32_t>(command.type()), command.id(),
           command.pin_reading(), command.text());
       wparam = static_cast<WPARAM>(packed.wparam);

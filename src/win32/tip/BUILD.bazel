@@ -1092,6 +1092,7 @@ mozc_cc_test(
         ":tip_private_context",
         ":tip_ui_handler_impl",
         "//protocol:commands_cc_proto",
+        "//renderer:pin_callback_token",
         "//testing:gunit_main",
     ],
 )

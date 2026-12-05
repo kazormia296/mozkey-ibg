@@ -197,6 +197,41 @@ class ScopedLegacyFeedbackUserProfile {
   bool had_previous_ = false;
   std::wstring previous_;
 };
+
+std::wstring WidePathForTest(const std::string& path) {
+  return std::filesystem::u8path(path).wstring();
+}
+
+std::wstring DefaultFeedbackDirectoryForTest(
+    const std::wstring& user_profile) {
+  const std::wstring app_data = JoinPath(user_profile, L"AppData");
+  const std::wstring local_low = JoinPath(app_data, L"LocalLow");
+  const std::wstring feedback_dir = JoinPath(local_low, L"Mozkey IbG");
+  if (!EnsureDirectory(app_data) || !EnsureDirectory(local_low) ||
+      !EnsureDirectory(feedback_dir)) {
+    return L"";
+  }
+  return feedback_dir;
+}
+
+std::wstring CreateLegacyFeedbackFileForTest(
+    const std::wstring& user_profile, const std::string& contents) {
+  const std::wstring legacy_dir =
+      JoinPath(JoinPath(JoinPath(user_profile, L"AppData"), L"LocalLow"),
+               L"MozkeyIbG");
+  if (!EnsureDirectory(JoinPath(user_profile, L"AppData")) ||
+      !EnsureDirectory(JoinPath(JoinPath(user_profile, L"AppData"),
+                                L"LocalLow")) ||
+      !EnsureDirectory(legacy_dir)) {
+    return L"";
+  }
+  const std::wstring path = JoinPath(legacy_dir, L"zenz_feedback.tsv");
+  if (WideToUtf8ForTest(path).empty() ||
+      !FileUtil::SetContents(WideToUtf8ForTest(path), contents).ok()) {
+    return L"";
+  }
+  return path;
+}
 #endif  // defined(_WIN32)
 
 #if defined(_WIN32)
@@ -209,6 +244,74 @@ TEST(ZenzFeedbackStoreTest, MigrationOnlyMatchesDefaultProfileCaseInsensitively)
       L"C:\\Users\\Example"));
   EXPECT_FALSE(internal::IsDefaultZenzFeedbackProfileDirectory(
       L"C:\\Temp\\test-profile", L"C:\\Users\\Example"));
+}
+
+TEST(ZenzFeedbackStoreTest, MigrationCopiesDefaultProfileAndRetainsLegacyFile) {
+  const TempDirectory user_profile_temp = testing::MakeTempDirectoryOrDie();
+  const std::wstring user_profile = WidePathForTest(user_profile_temp.path());
+  const std::wstring feedback_dir =
+      DefaultFeedbackDirectoryForTest(user_profile);
+  ASSERT_FALSE(feedback_dir.empty());
+  const std::string contents = "v2\taccepted\tkey\tempty\tlegacy\t\n";
+  const std::wstring old_path =
+      CreateLegacyFeedbackFileForTest(user_profile, contents);
+  ASSERT_FALSE(old_path.empty());
+
+  EXPECT_TRUE(internal::MigrateLegacyFeedbackFileForProfile(user_profile,
+                                                            feedback_dir));
+  const std::string new_path = WideToUtf8ForTest(
+      JoinPath(feedback_dir, L"zenz_feedback.tsv"));
+  const auto migrated = FileUtil::GetContents(new_path);
+  ASSERT_TRUE(migrated.ok());
+  EXPECT_EQ(*migrated, contents);
+  const auto legacy = FileUtil::GetContents(WideToUtf8ForTest(old_path));
+  ASSERT_TRUE(legacy.ok());
+  EXPECT_EQ(*legacy, contents);
+}
+
+TEST(ZenzFeedbackStoreTest, MigrationDoesNotOverwriteExistingFeedbackFile) {
+  const TempDirectory user_profile_temp = testing::MakeTempDirectoryOrDie();
+  const std::wstring user_profile = WidePathForTest(user_profile_temp.path());
+  const std::wstring feedback_dir =
+      DefaultFeedbackDirectoryForTest(user_profile);
+  ASSERT_FALSE(feedback_dir.empty());
+  const std::string legacy_contents = "legacy\n";
+  const std::wstring old_path =
+      CreateLegacyFeedbackFileForTest(user_profile, legacy_contents);
+  ASSERT_FALSE(old_path.empty());
+  const std::string new_path = WideToUtf8ForTest(
+      JoinPath(feedback_dir, L"zenz_feedback.tsv"));
+  const std::string existing_contents = "existing\n";
+  ASSERT_TRUE(FileUtil::SetContents(new_path, existing_contents).ok());
+
+  EXPECT_FALSE(internal::MigrateLegacyFeedbackFileForProfile(user_profile,
+                                                             feedback_dir));
+  const auto existing = FileUtil::GetContents(new_path);
+  ASSERT_TRUE(existing.ok());
+  EXPECT_EQ(*existing, existing_contents);
+  const auto legacy = FileUtil::GetContents(WideToUtf8ForTest(old_path));
+  ASSERT_TRUE(legacy.ok());
+  EXPECT_EQ(*legacy, legacy_contents);
+}
+
+TEST(ZenzFeedbackStoreTest, MigrationSkipsReplacementProfile) {
+  const TempDirectory user_profile_temp = testing::MakeTempDirectoryOrDie();
+  const TempDirectory replacement_profile_temp =
+      testing::MakeTempDirectoryOrDie();
+  const std::wstring user_profile = WidePathForTest(user_profile_temp.path());
+  const std::wstring replacement_profile =
+      WidePathForTest(replacement_profile_temp.path());
+  const std::wstring old_path =
+      CreateLegacyFeedbackFileForTest(user_profile, "legacy\n");
+  ASSERT_FALSE(old_path.empty());
+
+  EXPECT_FALSE(internal::MigrateLegacyFeedbackFileForProfile(
+      user_profile, replacement_profile));
+  EXPECT_FALSE(FileUtil::FileExists(WideToUtf8ForTest(
+      JoinPath(replacement_profile, L"zenz_feedback.tsv"))).ok());
+  const auto legacy = FileUtil::GetContents(WideToUtf8ForTest(old_path));
+  ASSERT_TRUE(legacy.ok());
+  EXPECT_EQ(*legacy, "legacy\n");
 }
 #endif  // defined(_WIN32)
 

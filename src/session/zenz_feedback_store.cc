@@ -227,26 +227,15 @@ std::wstring GetUserProfileFromEnvironment() {
 }
 
 void MigrateLegacyFeedbackFile(const std::wstring& dir) {
-  const std::wstring user_profile = GetUserProfileFromEnvironment();
-  if (!internal::IsDefaultZenzFeedbackProfileDirectory(dir, user_profile)) {
+  static std::mutex migration_mutex;
+  static bool attempted = false;
+  const std::lock_guard<std::mutex> lock(migration_mutex);
+  if (attempted) {
     return;
   }
-
-  const std::wstring new_path = GetFeedbackPathWideFromDir(dir);
-  if (::GetFileAttributesW(new_path.c_str()) != INVALID_FILE_ATTRIBUTES ||
-      ::GetLastError() != ERROR_FILE_NOT_FOUND) {
-    return;
-  }
-
-  const std::wstring old_path =
-      user_profile + L"\\AppData\\LocalLow\\MozkeyIbG\\zenz_feedback.tsv";
-  if (!::CopyFileW(old_path.c_str(), new_path.c_str(), TRUE)) {
-    StoreDebugOutputWide(
-        std::wstring(L"legacy feedback copy failed error=")
-            .append(std::to_wstring(::GetLastError())));
-    return;
-  }
-  StoreDebugOutputWide(L"legacy feedback copied");
+  attempted = true;
+  internal::MigrateLegacyFeedbackFileForProfile(
+      GetUserProfileFromEnvironment(), dir);
 }
 
 std::wstring GetFeedbackPathWide() {
@@ -1373,6 +1362,52 @@ bool IsDefaultZenzFeedbackProfileDirectory(
       user_profile + L"\\AppData\\LocalLow\\Mozkey IbG";
   return ::CompareStringOrdinal(profile_dir.c_str(), -1, default_dir.c_str(),
                                 -1, TRUE) == CSTR_EQUAL;
+}
+
+bool MigrateLegacyFeedbackFileForProfile(
+    const std::wstring& user_profile, const std::wstring& profile_dir) {
+  if (!IsDefaultZenzFeedbackProfileDirectory(profile_dir, user_profile)) {
+    return false;
+  }
+
+  const std::wstring new_path = GetFeedbackPathWideFromDir(profile_dir);
+  if (::GetFileAttributesW(new_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    return false;
+  }
+  const DWORD target_error = ::GetLastError();
+  if (target_error != ERROR_FILE_NOT_FOUND &&
+      target_error != ERROR_PATH_NOT_FOUND) {
+    StoreDebugOutputWide(
+        std::wstring(L"feedback migration target check failed error=")
+            .append(std::to_wstring(target_error)));
+    return false;
+  }
+
+  const std::wstring old_path =
+      user_profile + L"\\AppData\\LocalLow\\MozkeyIbG\\zenz_feedback.tsv";
+  if (::GetFileAttributesW(old_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    const DWORD source_error = ::GetLastError();
+    if (source_error != ERROR_FILE_NOT_FOUND &&
+        source_error != ERROR_PATH_NOT_FOUND) {
+      StoreDebugOutputWide(
+          std::wstring(L"legacy feedback source check failed error=")
+              .append(std::to_wstring(source_error)));
+    }
+    return false;
+  }
+
+  if (!::CopyFileW(old_path.c_str(), new_path.c_str(), TRUE)) {
+    const DWORD error = ::GetLastError();
+    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND &&
+        error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) {
+      StoreDebugOutputWide(
+          std::wstring(L"legacy feedback copy failed error=")
+              .append(std::to_wstring(error)));
+    }
+    return false;
+  }
+  StoreDebugOutputWide(L"legacy feedback copied");
+  return true;
 }
 
 }  // namespace internal
