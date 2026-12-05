@@ -32,6 +32,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
+#include <set>
 #include <istream>
 #include <memory>
 #include <string>
@@ -55,6 +57,7 @@
 #include "base/system_util.h"
 #include "base/thread.h"
 #include "base/version.h"
+#include "config/roman_table_presets.h"
 #include "base/vlog.h"
 #include "protocol/config.pb.h"
 
@@ -299,15 +302,61 @@ bool MaybeMigrateMozkeyCustomKeymap(Config* config) {
 // product-default accessor so that a fresh profile, an older profile missing
 // newer fields, and "Reset to defaults" all resolve to the same values without
 // overwriting explicit user choices.
+// Reconcile only untouched system-managed rows. Custom rows always win.
+// This is deterministic and idempotent; the catalog is embedded and offline.
+void SyncEnglishPresetCatalog(Config* config) {
+  if (!config->auto_update_english_presets()) return;
+  using Entry = Config::EnglishInputException;
+  const auto& catalog = ConfigHandler::RecommendedEnglishInputExceptions();
+  std::map<std::string, const Entry*> official;
+  for (const auto& item : catalog) {
+    official.emplace(item.system_preset_id(), &item);
+  }
+  const std::set<std::string> suppressed(
+      config->suppressed_english_preset_ids().begin(),
+      config->suppressed_english_preset_ids().end());
+  std::set<std::string> custom_inputs;
+  for (const auto& rule : config->english_input_exceptions()) {
+    if (rule.system_preset_id().empty()) custom_inputs.insert(rule.input());
+  }
+  auto* entries = config->mutable_english_input_exceptions();
+  std::set<std::string> present;
+  for (int i = entries->size() - 1; i >= 0; --i) {
+    Entry* entry = entries->Mutable(i);
+    const std::string id = entry->system_preset_id();
+    if (id.empty()) continue;
+    const auto it = official.find(id);
+    if (it == official.end() || suppressed.count(id) != 0 ||
+        custom_inputs.count(it->second->input()) != 0 ||
+        !present.insert(id).second) {
+      entries->DeleteSubrange(i, 1);
+      continue;
+    }
+    // A managed row follows the packaged catalog's spelling and behavior.
+    // User edits are converted to custom rows in the UI before being saved.
+    *entry = *it->second;
+  }
+  for (const auto& preset : catalog) {
+    if (entries->size() >= 4096) break;
+    const std::string& id = preset.system_preset_id();
+    if (present.count(id) != 0 || suppressed.count(id) != 0 ||
+        custom_inputs.count(preset.input()) != 0) continue;
+    *entries->Add() = preset;
+  }
+}
+
 void ApplyMozkeyProductDefaults(Config* config) {
   if (!config->has_use_live_conversion()) {
     config->set_use_live_conversion(true);
+  }
+  if (!config->has_show_live_conversion_ruby_window()) {
+    config->set_show_live_conversion_ruby_window(true);
   }
   if (!config->has_show_candidate_window_on_initial_conversion()) {
     config->set_show_candidate_window_on_initial_conversion(true);
   }
   if (!config->has_use_direct_commit()) {
-    config->set_use_direct_commit(true);
+    config->set_use_direct_commit(false);
   }
   if (!config->has_direct_commit_key()) {
     config->set_direct_commit_key(kMozkeyDefaultDirectCommitKey);
@@ -351,7 +400,7 @@ void ApplyMozkeyProductDefaults(Config* config) {
     config->set_use_zenz_live_correction_right_context(true);
   }
   if (!config->has_use_realtime_conversion()) {
-    config->set_use_realtime_conversion(true);
+    config->set_use_realtime_conversion(false);
   }
 
 #ifdef _WIN32
@@ -381,6 +430,13 @@ void ApplyMozkeyProductDefaults(Config* config) {
     config->set_preedit_target_underline_color(0xc1a5ab);
   }
 #endif  // _WIN32
+  if (!config->has_enable_english_input_exceptions()) {
+    config->set_enable_english_input_exceptions(true);
+  }
+  if (!config->has_auto_update_english_presets()) {
+    config->set_auto_update_english_presets(true);
+  }
+  SyncEnglishPresetCatalog(config);
 }
 
 void AddCharacterFormRule(const absl::string_view group,
@@ -447,6 +503,20 @@ void SetMetaData(Config* config) {
   general_config->set_platform(SystemUtil::GetOSVersionString());
 }
 
+// These fields are assigned by SetMetaData, not by the user. Keep all other
+// GeneralConfig fields (including unknown fields) intact.
+void ClearGeneratedMetadata(Config* config) {
+  if (!config->has_general_config()) return;
+  auto* general = config->mutable_general_config();
+  general->clear_config_version();
+  general->clear_last_modified_time();
+  general->clear_last_modified_product_version();
+  general->clear_platform();
+  if (general->ByteSizeLong() == 0) {
+    config->clear_general_config();
+  }
+}
+
 void NormalizeConfig(Config* config) {
 #ifdef NDEBUG
   // Delete the optional field from the config.
@@ -481,6 +551,16 @@ void NormalizeConfig(Config* config) {
   }
 
   ApplyMozkeyProductDefaults(config);
+
+  // Punctuation-triggered conversion is an alternative to automatic live
+  // conversion. Prefer the explicit punctuation mode in legacy conflicts,
+  // including configs whose live-conversion field was absent.
+  if (config->use_auto_conversion()) {
+    config->set_use_live_conversion(false);
+  }
+
+  // Follows bundled preset revisions only while the saved snapshot is intact.
+  NormalizeRomanTablePreset(config);
 }
 
 class ConfigHandlerImpl final {
@@ -495,7 +575,9 @@ class ConfigHandlerImpl final {
   std::shared_ptr<const Config> GetSharedConfig() const;
   std::shared_ptr<const Config> GetSharedDefaultConfig() const;
 
-  void SetConfig(Config config);
+  bool SetConfig(Config config);
+  ConfigHandler::UpdateResult CompareAndSetConfig(
+      const Config& expected, Config config, Config* committed);
   void Reload();
 
   void SetConfigFileName(absl::string_view filename)
@@ -505,6 +587,9 @@ class ConfigHandlerImpl final {
 
  private:
   void SetConfigInternal(std::shared_ptr<Config> config);
+  bool SetConfigLocked(Config config, bool require_persistence)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void ReloadLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   std::string filename_ ABSL_GUARDED_BY(mutex_);
   std::atomic<uint64_t> config_hash_ = 0;   // hash of final config.
@@ -534,7 +619,29 @@ void ConfigHandlerImpl::SetConfigInternal(std::shared_ptr<Config> config) {
   config_.store(std::move(config));
 }
 
-void ConfigHandlerImpl::SetConfig(Config config) {
+bool ConfigHandlerImpl::SetConfig(Config config) {
+  absl::WriterMutexLock lock(mutex_);
+  return SetConfigLocked(std::move(config), /*require_persistence=*/false);
+}
+
+ConfigHandler::UpdateResult ConfigHandlerImpl::CompareAndSetConfig(
+    const Config& expected, Config config, Config* committed) {
+  if (committed == nullptr) {
+    return ConfigHandler::UpdateResult::kFailure;
+  }
+  absl::WriterMutexLock lock(mutex_);
+  if (GetSharedConfig()->SerializeAsString() != expected.SerializeAsString()) {
+    return ConfigHandler::UpdateResult::kConflict;
+  }
+  if (!SetConfigLocked(std::move(config), /*require_persistence=*/true)) {
+    return ConfigHandler::UpdateResult::kFailure;
+  }
+  *committed = *GetSharedConfig();
+  return ConfigHandler::UpdateResult::kSuccess;
+}
+
+bool ConfigHandlerImpl::SetConfigLocked(Config config,
+                                        bool require_persistence) {
   MaybeMigrateMozkeyCustomKeymap(&config);
 
   const uint64_t config_hash = CityFingerprint(config.SerializeAsString());
@@ -542,7 +649,7 @@ void ConfigHandlerImpl::SetConfig(Config config) {
   // If the wire format of config is identical to the one of the previously
   // stored config, skip updating.
   if (config_hash_ == config_hash) {
-    return;
+    return true;
   }
 
   auto output_config = std::make_shared<Config>(std::move(config));
@@ -550,24 +657,36 @@ void ConfigHandlerImpl::SetConfig(Config config) {
   // Fix config because `config` may be broken.
   NormalizeConfig(output_config.get());
 
-  // If the wire format of the config w/o metadata is identical to the one of
-  // the previous config, skip updating.
-  output_config->mutable_general_config()->clear_last_modified_time();
+  // Compare the same metadata-free representation after every normalization,
+  // including the first save from a profile without server metadata.
+  ClearGeneratedMetadata(output_config.get());
   const uint64_t content_hash =
       CityFingerprint(output_config->SerializeAsString());
   if (content_hash_ == content_hash) {
-    return;
+    return true;
   }
-  content_hash_ = content_hash;
 
-  // Set metadata and update `config_hash_`.
   SetMetaData(output_config.get());
-  config_hash_ = CityFingerprint(output_config->SerializeAsString());
-
-  const std::string filename = GetConfigFileName();
+  const std::string serialized = output_config->SerializeAsString();
+  const std::string& filename = filename_;
 
   MOZC_VLOG(1) << "Setting new config: " << filename;
-  ConfigFileStream::AtomicUpdate(filename, output_config->SerializeAsString());
+  if (!ConfigFileStream::AtomicUpdate(filename, serialized)) {
+    LOG(ERROR) << "Failed to persist config";
+    if (require_persistence) {
+      // NormalizeConfig also changes the process-local logging level.
+      mozc::internal::SetConfigVLogLevel(GetSharedConfig()->verbose_level());
+    } else {
+      // Preserve the legacy runtime behavior, including incognito commands.
+      // The published config is not persisted; a subsequent save must retry.
+      config_hash_ = 0;
+      content_hash_ = 0;
+      SetConfigInternal(std::move(output_config));
+    }
+    return false;
+  }
+  content_hash_ = content_hash;
+  config_hash_ = CityFingerprint(serialized);
 
 #ifdef _WIN32
   ConfigFileStream::FixupFilePermission(filename);
@@ -582,11 +701,17 @@ void ConfigHandlerImpl::SetConfig(Config config) {
 #endif  // DEBUG
 
   SetConfigInternal(output_config);
+  return true;
 }
 
 // Reload from file
 void ConfigHandlerImpl::Reload() {
-  const std::string filename = GetConfigFileName();
+  absl::WriterMutexLock lock(mutex_);
+  ReloadLocked();
+}
+
+void ConfigHandlerImpl::ReloadLocked() {
+  const std::string& filename = filename_;
 
   MOZC_VLOG(1) << "Reloading config file: " << filename;
   std::unique_ptr<std::istream> is(ConfigFileStream::OpenReadBinary(filename));
@@ -629,9 +754,9 @@ void ConfigHandlerImpl::Reload() {
   // A missing or broken file has no persisted config to deduplicate against.
   if (loaded_from_file) {
     config_hash_ = CityFingerprint(input_config->SerializeAsString());
-    Config without_modified_time = *input_config;
-    without_modified_time.mutable_general_config()->clear_last_modified_time();
-    content_hash_ = CityFingerprint(without_modified_time.SerializeAsString());
+    Config without_metadata = *input_config;
+    ClearGeneratedMetadata(&without_metadata);
+    content_hash_ = CityFingerprint(without_metadata.SerializeAsString());
   } else {
     config_hash_ = 0;
     content_hash_ = 0;
@@ -641,12 +766,10 @@ void ConfigHandlerImpl::Reload() {
 }
 
 void ConfigHandlerImpl::SetConfigFileName(const absl::string_view filename) {
-  {
-    absl::WriterMutexLock lock(mutex_);
-    MOZC_VLOG(1) << "set new config file name: " << filename;
-    strings::Assign(filename_, filename);
-  }
-  Reload();
+  absl::WriterMutexLock lock(mutex_);
+  MOZC_VLOG(1) << "set new config file name: " << filename;
+  strings::Assign(filename_, filename);
+  ReloadLocked();
 }
 
 std::string ConfigHandlerImpl::GetConfigFileName() const {
@@ -661,8 +784,29 @@ std::shared_ptr<const Config> ConfigHandler::GetSharedConfig() {
   return GetConfigHandlerImpl()->GetSharedConfig();
 }
 
-void ConfigHandler::SetConfig(Config config) {
-  GetConfigHandlerImpl()->SetConfig(std::move(config));
+bool ConfigHandler::SetConfig(Config config) {
+  return GetConfigHandlerImpl()->SetConfig(std::move(config));
+}
+
+ConfigHandler::UpdateResult ConfigHandler::CompareAndSetConfig(
+    const Config& expected, Config config, Config* committed) {
+  return GetConfigHandlerImpl()->CompareAndSetConfig(
+      expected, std::move(config), committed);
+}
+
+bool ConfigHandler::RequiresDisplayRefresh(const Config& requested,
+                                          const Config& committed) {
+  const auto without_generated_metadata = [](Config config) {
+    ClearGeneratedMetadata(&config);
+    // Release builds normalize an explicitly set zero to an absent field.
+    // Both represent the same value in the settings UI.
+    if (config.verbose_level() == 0) {
+      config.clear_verbose_level();
+    }
+    return config.SerializeAsString();
+  };
+  return without_generated_metadata(requested) !=
+         without_generated_metadata(committed);
 }
 
 // static
@@ -674,6 +818,35 @@ Config ConfigHandler::GetProductDefaultConfig() {
   Config config = DefaultConfig();
   ApplyMozkeyProductDefaults(&config);
   return config;
+}
+
+const std::vector<Config::EnglishInputException>&
+ConfigHandler::RecommendedEnglishInputExceptions() {
+  static const std::vector<Config::EnglishInputException> presets = [] {
+    struct Row {
+      const char* input;
+      const char* preferred;
+      bool automatic;
+    };
+    static constexpr Row kCatalog[] = {
+#include "config/english_preset_catalog.inc"
+    };
+    std::vector<Config::EnglishInputException> result;
+    result.reserve(sizeof(kCatalog) / sizeof(kCatalog[0]));
+    for (const auto& r : kCatalog) {
+      Config::EnglishInputException preset;
+      preset.set_input(r.input);
+      preset.set_preferred(r.preferred);
+      preset.set_behavior(r.automatic
+          ? Config::EnglishInputException::AUTO_ASCII
+          : Config::EnglishInputException::CANDIDATE_ONLY);
+      preset.set_enabled(true);
+      preset.set_system_preset_id(r.input);
+      result.push_back(std::move(preset));
+    }
+    return result;
+  }();
+  return presets;
 }
 
 std::shared_ptr<const Config> ConfigHandler::GetSharedDefaultConfig() {

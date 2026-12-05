@@ -35,12 +35,17 @@
 
 #include "base/const.h"
 #include "protocol/commands.pb.h"
+#include "protocol/renderer_callback_provenance.h"
 
 namespace mozc {
 namespace renderer {
 namespace mac {
 bool MacServerSendCommand::SendCommand(const mozc::commands::SessionCommand &command,
                                        mozc::commands::Output *output) {
+  if (mozc::commands::GetRendererCallbackKind(command.type()) ==
+      mozc::commands::RendererCallbackKind::kUnsupported) {
+    return false;
+  }
   NSConnection *connection =
       [NSConnection connectionWithRegisteredName:@kProductPrefix "_Renderer_Connection" host:nil];
   const std::string command_string = command.SerializeAsString();

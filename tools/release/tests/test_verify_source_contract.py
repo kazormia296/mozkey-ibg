@@ -42,6 +42,153 @@ class ReleaseContractTests(unittest.TestCase):
         for no in ("https://github.com/other/mozkey-ibg", "https://evil.test/kazormia296/mozkey-ibg", "https://github.com/kazormia296/mozkey-ibg.evil", "https://github.com/koyasi777/mozkey.git"):
             self.assertFalse(c.EXPECTED_ORIGIN.fullmatch(no))
 
+    def write_dictionary_fixture(self, repo):
+        import json
+        release_ids = [
+            'merge-ut-dictionaries',
+            'mozcdic-ut-place-names',
+            'mozcdic-ut-sudachidict',
+            'mozcdic-ut-personal-names',
+            'jawiki-dump-index',
+        ]
+        lock = {
+            'schema_version': 'mozkey.daily_dictionary_source_lock.v2',
+            'profiles': {
+                'release-approved-only': {'source_ids': release_ids},
+                'local-evaluation': {'source_ids': release_ids + ['dic-nico-intersection-pixiv']},
+            },
+            'sources': {
+                'merge-ut-dictionaries': {
+                    'repository': 'https://github.com/example/merge.git',
+                    'revision': '1' * 40, 'release_approved': True,
+                    'local_evaluation_only': False,
+                },
+                'mozcdic-ut-place-names': {
+                    'repository': 'https://github.com/example/place.git',
+                    'revision': '2' * 40, 'release_approved': True,
+                    'local_evaluation_only': False,
+                },
+                'mozcdic-ut-sudachidict': {
+                    'repository': 'https://github.com/example/sudachi.git',
+                    'revision': '3' * 40, 'release_approved': True,
+                    'local_evaluation_only': False,
+                },
+                'mozcdic-ut-personal-names': {
+                    'repository': 'https://github.com/example/person.git',
+                    'revision': '4' * 40, 'release_approved': True,
+                    'local_evaluation_only': False,
+                },
+                'dic-nico-intersection-pixiv': {
+                    'repository': 'https://github.com/example/nico.git',
+                    'revision': '5' * 40, 'release_approved': False,
+                    'local_evaluation_only': True,
+                },
+                'jawiki-dump-index': {
+                    'version': '20260101', 'release_approved': True,
+                    'local_evaluation_only': False,
+                    'payloads': {'multistream_index': {
+                        'path': 'index.bz2', 'url': 'https://example.org/index.bz2',
+                        'sha256': 'A' * 64,
+                    }},
+                },
+            },
+        }
+        notice = (
+            '## merge-ut-dictionaries — dictionary construction\n'
+            '- Source: https://github.com/example/merge\n'
+            f'- Locked revision: `{"1" * 40}`\n'
+            '### Place names / Japan Post postal-code data\n'
+            '- Source: https://github.com/example/place\n'
+            f'- Locked revision: `{"2" * 40}`\n'
+            '### SudachiDict-derived entries\n'
+            '- Converted dictionary: https://github.com/example/sudachi\n'
+            f'- Locked revision: `{"3" * 40}`\n'
+            '## Personal names\n'
+            '- Source: https://github.com/example/person\n'
+            f'- Locked revision: `{"4" * 40}`\n'
+            '## Nico Nico Encyclopedia / pixiv Encyclopedia intersection\n'
+            '- **Not included in Mozkey IbG public artifacts.** The\n'
+            '  `release-approved-only` profile excludes this source from public artifacts.\n'
+            '- Imported source: https://github.com/example/upstream-nico\n'
+            f'- Upstream daily revision: `{"6" * 40}`\n'
+            '- Original project: https://github.com/example/nico\n'
+            f'  (local-evaluation pin: `{"5" * 40}`)\n'
+            '### Japanese Wikipedia index used for cost calculation\n'
+            '- Snapshot: `20260101`\n'
+            '- Locked file:\n  `index.bz2`\n'
+            '- Source URL:\n  https://example.org/index.bz2\n'
+            f'- Locked SHA-256:\n  `{"A" * 64}`\n'
+        )
+        lock_path = repo / 'tools/dictionary/daily_sources.lock.json'
+        notice_path = repo / 'src/data/installer/DICTIONARY_NOTICES.md'
+        for path, contents in ((lock_path, json.dumps(lock)), (notice_path, notice)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents, encoding='utf-8')
+        return lock_path, notice_path, lock, notice
+
+    def test_dictionary_notices_real_checkout(self):
+        c.check_dictionary_notices(pathlib.Path(__file__).resolve().parents[3])
+
+    def test_dictionary_notices_reject_stale_fields(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = pathlib.Path(d)
+            _, path, _, notice = self.write_dictionary_fixture(repo)
+            c.check_dictionary_notices(repo)
+            for before, after in (
+                *((str(i) * 40, '0' * 40) for i in range(1, 6)),
+                ('20260101', '20260102'),
+                ('`index.bz2`', '`old.bz2`'),
+                ('https://example.org/index.bz2', 'https://example.org/old.bz2'),
+                ('A' * 64, 'B' * 64),
+                ('https://github.com/example/merge', 'https://github.com/example/old-merge'),
+                ('https://github.com/example/place', 'https://github.com/example/old-place'),
+                ('https://github.com/example/sudachi', 'https://github.com/example/old-sudachi'),
+                ('https://github.com/example/person', 'https://github.com/example/old-person'),
+                ('https://github.com/example/nico', 'https://github.com/example/old-nico'),
+            ):
+                with self.subTest(before=before):
+                    path.write_text(notice.replace(before, after), encoding='utf-8')
+                    with self.assertRaisesRegex(ValueError, 'Dictionary notice mismatch'):
+                        c.check_dictionary_notices(repo)
+
+    def test_dictionary_notices_require_scoped_unique_fields(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = pathlib.Path(d)
+            _, path, _, notice = self.write_dictionary_fixture(repo)
+            field = ('- Original project: https://github.com/example/nico\n'
+                     f'  (local-evaluation pin: `{"5" * 40}`)\n')
+            for invalid in (
+                notice.replace(field, ''),
+                notice.replace(field, field * 2),
+                notice.replace(field, '') + '\n## Unrelated\n' + field,
+                notice + '\n## Personal names\n',
+            ):
+                with self.subTest(invalid=invalid):
+                    path.write_text(invalid, encoding='utf-8')
+                    with self.assertRaises(ValueError):
+                        c.check_dictionary_notices(repo)
+
+    def test_dictionary_notices_reject_new_sources(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            repo = pathlib.Path(d)
+            path, _, lock, _ = self.write_dictionary_fixture(repo)
+            lock['profiles']['release-approved-only']['source_ids'].append('new-source')
+            path.write_text(json.dumps(lock), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'profile sources changed'):
+                c.check_dictionary_notices(repo)
+
+    def test_dictionary_notices_reject_nico_in_release_profile(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            repo = pathlib.Path(d)
+            path, _, lock, _ = self.write_dictionary_fixture(repo)
+            lock['profiles']['release-approved-only']['source_ids'].append(
+                'dic-nico-intersection-pixiv')
+            path.write_text(json.dumps(lock), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'Nico/Pixiv must remain excluded'):
+                c.check_dictionary_notices(repo)
+
     def test_contract_with_synthetic_source(self):
         import json
         with tempfile.TemporaryDirectory() as d:
@@ -69,7 +216,9 @@ class ReleaseContractTests(unittest.TestCase):
                 path = repo / rel
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(contents, encoding='utf-8')
+            self.write_dictionary_fixture(repo)
             info = c.check_contract(repo, '1.0.0')
+            self.assertTrue(info['dictionary_notices_match_lock'])
             self.assertEqual('101.0.0', info['expected_msi_product_version'])
             self.assertEqual('MozkeyIbG_v1.0.0_windows_x64.msi',
                              info['expected_release_filenames']['windows_x64'])
@@ -80,6 +229,12 @@ class ReleaseContractTests(unittest.TestCase):
             self.assertEqual('C' * 64, info['llama_arm64_sha256'])
             self.assertEqual('Mozkey IbG', info['product_name'])
             self.assertEqual('422E6070-C76C-4F9B-96BE-FD9569E4B762', info['upgrade_code'])
+            notice_path = repo / 'src/data/installer/DICTIONARY_NOTICES.md'
+            notice = notice_path.read_text(encoding='utf-8')
+            notice_path.write_text(notice.replace('1' * 40, '0' * 40), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'Dictionary notice mismatch'):
+                c.check_contract(repo, '1.0.0')
+            notice_path.write_text(notice, encoding='utf-8')
             with self.assertRaises(ValueError):
                 c.check_contract(repo, '0.7.7')
             installer = repo / 'src/win32/installer/build_installer.py'
@@ -112,6 +267,8 @@ class ReleaseContractTests(unittest.TestCase):
     def test_workflow_does_not_publish_or_sign(self):
         workflow = (pathlib.Path(__file__).resolve().parents[3] /
                     ".github/workflows/windows-release-candidate.yml").read_text(encoding="utf-8")
+        self.assertIn("'tools/dictionary/daily_sources.lock.json'", workflow)
+        self.assertIn("'src/data/installer/DICTIONARY_NOTICES.md'", workflow)
         self.assertIn("contents: read", workflow)
         self.assertIn("github.ref == 'refs/heads/main'", workflow)
         self.assertIn("if-no-files-found: error", workflow)

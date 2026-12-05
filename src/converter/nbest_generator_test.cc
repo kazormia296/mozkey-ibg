@@ -728,6 +728,77 @@ TEST_F(NBestGeneratorTest, ParticleOmissionBonusTest) {
 
 // These tests use synthetic lattice nodes.  They neither require daily-profile
 // data nor rely on whichever candidate happened to rank first.
+TEST_F(NBestGeneratorTest, UserDictionarySpansTrackSelectedNodesAndOffsets) {
+  auto fixture = std::make_unique<MockDataAndImmutableConverter>();
+  Lattice lattice;
+  lattice.SetKey("きのうじしょごとじしょご");
+  const auto id = fixture->GetPosMatcher().GetGeneralNounId();
+  auto* prefix = lattice.NewNode();
+  prefix->key = "きのう";
+  prefix->value = "昨日";
+  prefix->lid = prefix->rid = id;
+  lattice.Insert(0, prefix);
+  auto* first = lattice.NewNode();
+  first->key = "じしょご";
+  first->value = "辞書語";
+  first->lid = first->rid = id;
+  first->attributes |= Node::USER_DICTIONARY;
+  lattice.Insert(prefix->key.size(), first);
+  auto* ordinary = lattice.NewNode();
+  ordinary->key = first->key;
+  ordinary->value = first->value;
+  ordinary->lid = ordinary->rid = id;
+  lattice.Insert(prefix->key.size(), ordinary);
+  auto* middle = lattice.NewNode();
+  middle->key = "と";
+  middle->value = "と";
+  middle->lid = middle->rid = id;
+  lattice.Insert(prefix->key.size() + first->key.size(), middle);
+  auto* last = lattice.NewNode();
+  last->key = first->key;
+  last->value = first->value;
+  last->lid = last->rid = id;
+  last->attributes |= Node::USER_DICTIONARY;
+  lattice.Insert(prefix->key.size() + first->key.size() + middle->key.size(),
+                 last);
+  const ConversionRequest request = ConvReq(ConversionRequest::CONVERSION);
+  auto generator = fixture->CreateNBestGenerator(lattice, request);
+  NBestGeneratorTestPeer peer(*generator);
+  Candidate candidate;
+  const std::vector<const Node*> selected = {prefix, first, middle, last};
+  peer.MakeCandidate(candidate, 0, 0, 0,
+                     absl::Span<const Node* const>(selected.data(),
+                                                   selected.size()));
+  ASSERT_EQ(candidate.key, "きのうじしょごとじしょご");
+  ASSERT_EQ(candidate.value, "昨日辞書語と辞書語");
+  ASSERT_EQ(candidate.user_dictionary_spans.size(), 2u);
+  const auto& a = candidate.user_dictionary_spans[0];
+  const auto& b = candidate.user_dictionary_spans[1];
+  EXPECT_EQ(a.key, first->key);
+  EXPECT_EQ(a.value, first->value);
+  EXPECT_EQ(a.key_offset, prefix->key.size());
+  EXPECT_EQ(a.value_offset, prefix->value.size());
+  EXPECT_EQ(a.lid, first->lid);
+  EXPECT_EQ(a.rid, first->rid);
+  EXPECT_EQ(b.key_offset, prefix->key.size() + first->key.size() +
+                              middle->key.size());
+  EXPECT_EQ(b.value_offset, prefix->value.size() + first->value.size() +
+                                middle->value.size());
+  EXPECT_EQ(b.key, last->key);
+  EXPECT_EQ(b.value, last->value);
+  // A homographic ordinary node must not acquire user-dictionary evidence
+  // just because the same spelling exists in the lattice.
+  const std::vector<const Node*> alternate = {prefix, ordinary, middle, last};
+  peer.MakeCandidate(candidate, 0, 0, 0,
+                     absl::Span<const Node* const>(alternate.data(),
+                                                   alternate.size()));
+  ASSERT_EQ(candidate.user_dictionary_spans.size(), 1u);
+  EXPECT_EQ(candidate.user_dictionary_spans[0].key_offset,
+            prefix->key.size() + first->key.size() + middle->key.size());
+  candidate.Clear();
+  EXPECT_TRUE(candidate.user_dictionary_spans.empty());
+}
+
 TEST_F(NBestGeneratorTest, GeneralNounFullNameRecoveredFromLattice) {
   auto fixture = std::make_unique<MockDataAndImmutableConverter>();
   Lattice lattice;
@@ -1253,6 +1324,7 @@ TEST_F(NBestGeneratorTest, GeographicCompoundRequiresMatchingPOSAndEnding) {
       EXPECT_EQ(candidate.proper_noun_spans[0].key_offset, 0u);
       EXPECT_EQ(candidate.proper_noun_spans[0].value_offset, 0u);
       EXPECT_FALSE(candidate.proper_noun_spans[0].verified_personal_full_name);
+      EXPECT_TRUE(candidate.proper_noun_spans[0].is_geographic_name);
     }
   };
 
@@ -1332,6 +1404,46 @@ TEST_F(NBestGeneratorTest, GeographicCompoundSpanDoesNotIncludeSurroundingText) 
   EXPECT_EQ(candidate.value, "今日は相生市に行く");
 }
 
+TEST_F(NBestGeneratorTest, GeographicNameClassificationPreservesOtherNames) {
+  auto fixture = std::make_unique<MockDataAndImmutableConverter>();
+  const auto& pos = fixture->GetPosMatcher();
+  for (bool geographic : {false, true}) {
+    for (bool company_suffix : {false, true}) {
+      SCOPED_TRACE(geographic);
+      SCOPED_TRACE(company_suffix);
+      Lattice lattice;
+      lattice.SetKey(company_suffix ? "やまぐちしょうじ" : "やまぐち");
+      auto* name = lattice.NewNode();
+      name->key = "やまぐち";
+      name->value = "山口";
+      name->lid = name->rid = geographic ? pos.GetGeographicProperNounId()
+                                        : pos.GetLastNameId();
+      lattice.Insert(0, name);
+      std::vector<const Node*> selected = {name};
+      if (company_suffix) {
+        auto* suffix = lattice.NewNode();
+        suffix->key = "しょうじ";
+        suffix->value = "商事";
+        suffix->lid = suffix->rid = pos.GetGeneralNounId();
+        lattice.Insert(name->key.size(), suffix);
+        selected.push_back(suffix);
+      }
+      auto generator = fixture->CreateNBestGenerator(
+          lattice, ConvReq(ConversionRequest::CONVERSION));
+      NBestGeneratorTestPeer peer(*generator);
+      Candidate candidate;
+      peer.MakeCandidate(candidate, 0, 0, 0,
+                         absl::Span<const Node* const>(selected.data(),
+                                                       selected.size()));
+      ASSERT_EQ(candidate.proper_noun_spans.size(), 1u);
+      const auto& span = candidate.proper_noun_spans.front();
+      EXPECT_EQ(span.value, company_suffix ? "山口商事" : "山口");
+      EXPECT_EQ(span.is_geographic_name, geographic && !company_suffix);
+      EXPECT_FALSE(span.verified_personal_full_name);
+    }
+  }
+}
+
 TEST_F(NBestGeneratorTest, AmbiguousCityHasSameFullSpanForOneOrTwoNodes) {
   auto fixture = std::make_unique<MockDataAndImmutableConverter>();
   const auto& pos = fixture->GetPosMatcher();
@@ -1357,6 +1469,7 @@ TEST_F(NBestGeneratorTest, AmbiguousCityHasSameFullSpanForOneOrTwoNodes) {
     ASSERT_EQ(candidate.proper_noun_spans.size(), 1u);
     EXPECT_EQ(candidate.proper_noun_spans[0].key, "あきたし");
     EXPECT_EQ(candidate.proper_noun_spans[0].value, "秋田市");
+    EXPECT_TRUE(candidate.proper_noun_spans[0].is_geographic_name);
     EXPECT_EQ(candidate.proper_noun_spans[0].token_readings,
               (std::vector<std::string>{"あきたし"}));
   }
@@ -1386,6 +1499,7 @@ TEST_F(NBestGeneratorTest, AmbiguousCityHasSameFullSpanForOneOrTwoNodes) {
     ASSERT_EQ(candidate.proper_noun_spans.size(), 1u);
     EXPECT_EQ(candidate.proper_noun_spans[0].key, "あきたし");
     EXPECT_EQ(candidate.proper_noun_spans[0].value, "秋田市");
+    EXPECT_TRUE(candidate.proper_noun_spans[0].is_geographic_name);
     EXPECT_EQ(candidate.proper_noun_spans[0].token_readings,
               (std::vector<std::string>{"あきた", "し"}));
   }

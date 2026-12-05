@@ -201,3 +201,36 @@ mozc_py_library(
     name = "vs_util",
     srcs = ["vs_util.py"],
 )
+
+py_test(
+    name = "vs_util_sdk_test",
+    size = "small",
+    srcs = ["vs_util_sdk_test.py"],
+    deps = [":vs_util"],
+)
+
+py_test(
+    name = "build_qt_sdk_test",
+    size = "small",
+    srcs = [
+        "build_qt.py",
+        "build_qt_sdk_test.py",
+        "progress_printer.py",
+    ],
+    imports = ["."],
+    deps = [":vs_util"],
+)
+
+mozc_py_library(
+    name = "create_bazel_vendor_lib",
+    srcs = ["create_bazel_vendor.py"],
+)
+
+py_test(
+    name = "create_bazel_vendor_test",
+    size = "small",
+    srcs = ["create_bazel_vendor_test.py"],
+    # The test creates a temporary Git repository using host Git.
+    env_inherit = ["PATH"],
+    deps = [":create_bazel_vendor_lib"],
+)

@@ -203,6 +203,17 @@ void NBestGenerator<TConnector>::MakeCandidate(
     }
     if (node->attributes & Node::USER_DICTIONARY) {
       candidate.attributes |= Attribute::USER_DICTIONARY;
+      if (node->node_type == Node::NOR_NODE && !node->key.empty() &&
+          !node->value.empty()) {
+        candidate.user_dictionary_spans.push_back({
+            .key_offset = candidate.key.size() - node->key.size(),
+            .value_offset = candidate.value.size() - node->value.size(),
+            .key = node->key,
+            .value = node->value,
+            .lid = node->lid,
+            .rid = node->rid,
+        });
+      }
     }
     if (node->attributes & Node::EMOTICON) {
       candidate.ranking_constraints |= RankingConstraint::NO_TOP;
@@ -296,6 +307,10 @@ void NBestGenerator<TConnector>::MakeCandidate(
           ((pos_matcher_.IsUniqueNoun(node->lid) &&
             pos_matcher_.IsUniqueNoun(node->rid)) ||
            geographic_compound);
+      const bool is_geographic_node =
+          is_proper && pos_matcher_.IsGeographicProperNoun(node->lid) &&
+          (pos_matcher_.IsGeographicProperNoun(node->rid) ||
+           geographic_compound);
       bool named_ending = false;
       if (eligible_node && expression_open && !is_proper) {
         for (const auto& ending : kNameEndings) {
@@ -321,6 +336,11 @@ void NBestGenerator<TConnector>::MakeCandidate(
         span.key.append(node->key);
         span.value.append(node->value);
         span.token_readings.push_back(node->key);
+        // Geographic suffixes extend a geographic expression, but 商事 and
+        // other proper-name types make it a mixed/non-geographic expression.
+        span.is_geographic_name =
+            span.is_geographic_name &&
+            (is_geographic_node || (named_ending && node->value != "商事"));
         // Only assert a full name when the span began at the surname,
         // not if a preceding unrelated proper noun was merged into it.
         if (surname_given_boundary &&
@@ -336,6 +356,7 @@ void NBestGenerator<TConnector>::MakeCandidate(
         span.key = node->key;
         span.value = node->value;
         span.token_readings.push_back(node->key);
+        span.is_geographic_name = is_geographic_node;
         // A single surname-to-given-name dictionary token is a
         // full-name candidate even when its reading is ambiguous.
         span.verified_personal_full_name =

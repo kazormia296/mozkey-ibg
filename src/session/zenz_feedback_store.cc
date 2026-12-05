@@ -123,23 +123,7 @@ std::wstring RedactedWidePathStats(const wchar_t* label,
 
 bool EnsureDirectoryExists(const std::wstring& dir);
 bool IsWritableDirectory(const std::wstring& dir);
-
-std::wstring GetUserProfileDir() {
-  wchar_t buffer[MAX_PATH] = {};
-  const DWORD n = ::GetEnvironmentVariableW(L"USERPROFILE", buffer, MAX_PATH);
-  if (n == 0 || n >= MAX_PATH) {
-    return L"";
-  }
-  return std::wstring(buffer, n);
-}
-
-std::wstring GetLocalLowAppDataDir() {
-  const std::wstring user_profile = GetUserProfileDir();
-  if (user_profile.empty()) {
-    return L"";
-  }
-  return user_profile + L"\\AppData\\LocalLow";
-}
+void MigrateLegacyFeedbackFile(const std::wstring& dir);
 
 bool IsWritableDirectory(const std::wstring& dir) {
   if (dir.empty()) {
@@ -189,30 +173,32 @@ bool IsWritableDirectory(const std::wstring& dir) {
 }
 
 std::wstring GetFeedbackDirWide() {
-  const std::wstring local_low = GetLocalLowAppDataDir();
-  if (local_low.empty()) {
-    StoreDebugOutputWide(L"LocalLow path unavailable");
+  // Keep feedback under SystemUtil's product profile; only its default path
+  // is eligible for migration from the old Windows location.
+  const std::wstring dir = Utf8ToWide(SystemUtil::GetUserProfileDirectory());
+  if (dir.empty()) {
+    StoreDebugOutputWide(L"user profile path unavailable");
     return L"";
   }
 
-  const std::wstring dir = local_low + L"\\MozkeyIbG";
-
   if (!EnsureDirectoryExists(dir)) {
     StoreDebugOutputWide(
-      std::wstring(L"LocalLow MozkeyIbG dir cannot be created ")
+      std::wstring(L"MozkeyIbG profile dir cannot be created ")
           .append(RedactedWidePathStats(L"dir", dir)));
     return L"";
   }
 
   if (!IsWritableDirectory(dir)) {
     StoreDebugOutputWide(
-      std::wstring(L"LocalLow MozkeyIbG dir not writable ")
+      std::wstring(L"MozkeyIbG profile dir not writable ")
           .append(RedactedWidePathStats(L"dir", dir)));
     return L"";
   }
 
+  MigrateLegacyFeedbackFile(dir);
+
   StoreDebugOutputWide(
-    std::wstring(L"selected LocalLow MozkeyIbG dir ")
+    std::wstring(L"selected MozkeyIbG profile dir ")
         .append(RedactedWidePathStats(L"dir", dir)));
   return dir;
 }
@@ -223,6 +209,33 @@ std::wstring GetFeedbackPathWideFromDir(const std::wstring& dir) {
   }
 
   return dir + L"\\zenz_feedback.tsv";
+}
+
+std::wstring GetUserProfileFromEnvironment() {
+  const DWORD required = ::GetEnvironmentVariableW(L"USERPROFILE", nullptr, 0);
+  if (required == 0 || required > 32767) {
+    return L"";
+  }
+  std::wstring user_profile(required, L'\0');
+  const DWORD length = ::GetEnvironmentVariableW(
+      L"USERPROFILE", user_profile.data(), required);
+  if (length == 0 || length >= required) {
+    return L"";
+  }
+  user_profile.resize(length);
+  return user_profile;
+}
+
+void MigrateLegacyFeedbackFile(const std::wstring& dir) {
+  static std::mutex migration_mutex;
+  static bool attempted = false;
+  const std::lock_guard<std::mutex> lock(migration_mutex);
+  if (attempted) {
+    return;
+  }
+  attempted = true;
+  internal::MigrateLegacyFeedbackFileForProfile(
+      GetUserProfileFromEnvironment(), dir);
 }
 
 std::wstring GetFeedbackPathWide() {
@@ -1336,6 +1349,69 @@ bool AppendRecord(absl::string_view action,
 }
 
 }  // namespace
+
+#if defined(_WIN32)
+namespace internal {
+
+bool IsDefaultZenzFeedbackProfileDirectory(
+    const std::wstring& profile_dir, const std::wstring& user_profile) {
+  if (profile_dir.empty() || user_profile.empty()) {
+    return false;
+  }
+  const std::wstring default_dir =
+      user_profile + L"\\AppData\\LocalLow\\Mozkey IbG";
+  return ::CompareStringOrdinal(profile_dir.c_str(), -1, default_dir.c_str(),
+                                -1, TRUE) == CSTR_EQUAL;
+}
+
+bool MigrateLegacyFeedbackFileForProfile(
+    const std::wstring& user_profile, const std::wstring& profile_dir) {
+  if (!IsDefaultZenzFeedbackProfileDirectory(profile_dir, user_profile)) {
+    return false;
+  }
+
+  const std::wstring new_path = GetFeedbackPathWideFromDir(profile_dir);
+  if (::GetFileAttributesW(new_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    return false;
+  }
+  const DWORD target_error = ::GetLastError();
+  if (target_error != ERROR_FILE_NOT_FOUND &&
+      target_error != ERROR_PATH_NOT_FOUND) {
+    StoreDebugOutputWide(
+        std::wstring(L"feedback migration target check failed error=")
+            .append(std::to_wstring(target_error)));
+    return false;
+  }
+
+  const std::wstring old_path =
+      user_profile + L"\\AppData\\LocalLow\\MozkeyIbG\\zenz_feedback.tsv";
+  if (::GetFileAttributesW(old_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    const DWORD source_error = ::GetLastError();
+    if (source_error != ERROR_FILE_NOT_FOUND &&
+        source_error != ERROR_PATH_NOT_FOUND) {
+      StoreDebugOutputWide(
+          std::wstring(L"legacy feedback source check failed error=")
+              .append(std::to_wstring(source_error)));
+    }
+    return false;
+  }
+
+  if (!::CopyFileW(old_path.c_str(), new_path.c_str(), TRUE)) {
+    const DWORD error = ::GetLastError();
+    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND &&
+        error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) {
+      StoreDebugOutputWide(
+          std::wstring(L"legacy feedback copy failed error=")
+              .append(std::to_wstring(error)));
+    }
+    return false;
+  }
+  StoreDebugOutputWide(L"legacy feedback copied");
+  return true;
+}
+
+}  // namespace internal
+#endif  // defined(_WIN32)
 
 ZenzFeedbackDecision ZenzFeedbackStore::Decide(
     absl::string_view key,

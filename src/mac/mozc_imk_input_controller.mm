@@ -38,7 +38,9 @@
 #include <stdlib.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -67,6 +69,7 @@
 #include "protocol/candidate_window.pb.h"
 #include "protocol/commands.pb.h"
 #include "protocol/config.pb.h"
+#include "protocol/renderer_callback_provenance.h"
 #include "renderer/renderer_client.h"
 
 using mozc::kProductNameInEnglish;
@@ -185,6 +188,18 @@ absl::string_view GetModeId(CompositionMode mode) {
       LOG(ERROR) << "The code should not reach here.";
       return kRomanModeId;
   }
+}
+
+// The IDs are assigned by mozc_macos_qt_application in bazel/qt.bzl,
+// using MACOS_BUNDLE_ID_PREFIX from config.bzl. Match only dictionary tools.
+bool ShouldSuppressLiveConversion(absl::string_view bundle_id) {
+  return bundle_id ==
+             absl::string_view(mozc::MacUtil::GetLabelForSuffix(
+                 "Tool.DictionaryCostInspector")) ||
+         bundle_id == absl::string_view(mozc::MacUtil::GetLabelForSuffix(
+                          "Tool.DictionaryTool")) ||
+         bundle_id == absl::string_view(mozc::MacUtil::GetLabelForSuffix(
+                          "Tool.WordRegisterDialog"));
 }
 
 bool CanOpenLink(absl::string_view bundle_id) {
@@ -388,6 +403,7 @@ NSString *TrimIncompleteZenzSurrogateEdges(NSString *text) {
   verticalWriting_ = false;
   liveConversionAnchorLeft_ = 0;
   hasLiveConversionAnchorLeft_ = false;
+  suppressLiveConversion_ = false;
   useLiveConversion_ = false;
   useConversionStatusIndicator_ = false;
   useZenzContextAcquisition_ = false;
@@ -567,7 +583,8 @@ NSString *TrimIncompleteZenzSurrogateEdges(NSString *text) {
   }
   [keyCodeMap_ setInputMode:input_mode];
   yenSignCharacter_ = config.yen_sign_character();
-  useLiveConversion_ = config.use_live_conversion();
+  useLiveConversion_ =
+      config.use_live_conversion() && !suppressLiveConversion_;
   useConversionStatusIndicator_ = config.show_conversion_status_indicator();
   // Avoid an extra TEST_SEND_KEY round trip for ordinary Mozc input.
   useZenzContextAcquisition_ =
@@ -687,6 +704,10 @@ NSString *TrimIncompleteZenzSurrogateEdges(NSString *text) {
 
 - (void)setupCapability {
   Capability capability;
+  // InputMethodKit creates one controller per client input session. Bind
+  // this policy at capability setup, before the client creates its session.
+  suppressLiveConversion_ = ShouldSuppressLiveConversion(clientBundle_);
+  capability.set_suppress_live_conversion(suppressLiveConversion_);
 
   if (CanSelectedRange(clientBundle_)) {
     capability.set_text_deletion(Capability::DELETE_PRECEDING_TEXT);
@@ -1362,6 +1383,7 @@ NSString *TrimIncompleteZenzSurrogateEdges(NSString *text) {
   }
 
   rendererCommand_.set_visible(true);
+  rendererCommand_.clear_conversion_status_preedit_bounds();
 
   NSRect preeditRect = NSZeroRect;
   const uint64_t geometryEpoch = rendererCommandFocusEpoch_;
@@ -1370,6 +1392,7 @@ NSString *TrimIncompleteZenzSurrogateEdges(NSString *text) {
   const int32_t position = GetRendererAnchorPosition(rendererCommand_.output());
   const bool hasLiveConversionReading =
       HasLiveConversionReading(rendererCommand_.output());
+  const bool hasPreedit = rendererCommand_.output().has_preedit();
 
   // Some applications throw an exception from
   // attributesForCharacterIndex:lineHeightRectangle:.
@@ -1399,6 +1422,94 @@ NSString *TrimIncompleteZenzSurrogateEdges(NSString *text) {
     SetRendererRectangle(
         preeditRect, NSMakePoint(candidate_left, baseline.y),
         rendererCommand_.mutable_preedit_rectangle());
+
+    rendererCommand_.clear_conversion_status_preedit_bounds();
+    // A character-specific line-height rectangle is NOT the entire preedit.
+    // Ask for line fragments of the marked range, keeping the established
+    // candidate anchor untouched. Some IMK hosts do not implement reliable
+    // full-range geometry, so failure is an optional-data path.
+    if (useConversionStatusIndicator_ && hasPreedit &&
+        [composedString_ length] > 0) {
+      @try {
+        const NSRange marked = [[self client] markedRange];
+        const NSUInteger length = [composedString_ length];
+        if (marked.location != NSNotFound && marked.length == length &&
+            marked.location <= NSUIntegerMax - marked.length &&
+            length <= 1024 && position >= 0 &&
+            static_cast<NSUInteger>(position) < length) {
+          const NSUInteger end = NSMaxRange(marked);
+          const NSRange anchor_range = NSMakeRange(
+              marked.location + static_cast<NSUInteger>(position), 1);
+          NSRect reference = [[self client]
+              firstRectForCharacterRange:anchor_range actualRange:nullptr];
+          reference = NSRectFromCGRect(
+              CGRectStandardize(NSRectToCGRect(reference)));
+          if (!NSIsEmptyRect(reference)) {
+            NSRect total = NSZeroRect;
+            NSUInteger cursor = marked.location;
+            bool complete = false;
+            // Bounded by line fragments, not characters, on ordinary hosts.
+            for (int fragment = 0; fragment < 64 && cursor < end;
+                 ++fragment) {
+              NSRange actual = NSMakeRange(NSNotFound, 0);
+              NSRect part = [[self client]
+                  firstRectForCharacterRange:NSMakeRange(cursor, end - cursor)
+                  actualRange:&actual];
+              part = NSRectFromCGRect(
+                  CGRectStandardize(NSRectToCGRect(part)));
+              if (NSIsEmptyRect(part) || actual.location == NSNotFound ||
+                  actual.length == 0 || actual.location > cursor ||
+                  NSMaxRange(actual) <= cursor || NSMaxRange(actual) > end) {
+                break;
+              }
+              total = cursor == marked.location ? part : NSUnionRect(total, part);
+              cursor = NSMaxRange(actual);
+              complete = cursor == end;
+            }
+            // The host calls above can move the focus domain, which clears
+            // |rendererCommand_|; never write geometry into a newer command.
+            if (complete &&
+                [self isCurrentNonSecureTextQueryEpoch:geometryEpoch] &&
+                std::isfinite(NSMinX(total)) &&
+                std::isfinite(NSMaxX(total)) &&
+                std::isfinite(NSMinY(total)) &&
+                std::isfinite(NSMaxY(total)) &&
+                std::isfinite(NSMinX(reference)) &&
+                std::isfinite(NSMaxY(reference))) {
+              // Use the anchor to translate and invert the Cocoa Y-axis into
+              // the same legacy host coordinates as preedit_rectangle.
+              const auto& anchor = rendererCommand_.preedit_rectangle();
+              const double x0 = baseline.x - NSMinX(reference);
+              const double y0 = anchor.top() + NSMaxY(reference);
+              const double left = x0 + NSMinX(total);
+              const double right = x0 + NSMaxX(total);
+              const double top = y0 - NSMaxY(total);
+              const double bottom = y0 - NSMinY(total);
+              if (left < right && top < bottom &&
+                  left >= std::numeric_limits<int32_t>::min() &&
+                  right <= std::numeric_limits<int32_t>::max() &&
+                  top >= std::numeric_limits<int32_t>::min() &&
+                  bottom <= std::numeric_limits<int32_t>::max()) {
+                auto* box = rendererCommand_
+                    .mutable_conversion_status_preedit_bounds();
+                box->set_left(static_cast<int32_t>(std::floor(left)));
+                box->set_top(static_cast<int32_t>(std::floor(top)));
+                box->set_right(static_cast<int32_t>(std::ceil(right)));
+                box->set_bottom(static_cast<int32_t>(std::ceil(bottom)));
+              }
+            }
+          }
+        }
+      } @catch (NSException *exception) {
+        // The main renderer command and its anchor remain usable.
+        DLOG(WARNING) << "Cannot obtain complete IMK preedit bounds: "
+                      << [[exception name] UTF8String];
+      }
+      if (![self isCurrentNonSecureTextQueryEpoch:geometryEpoch]) {
+        [self clearCandidates];
+        return;
+      }
+    }
 
     rendererCommand_.clear_ruby_preedit_rectangle();
 
@@ -1904,6 +2015,10 @@ NSString *TrimIncompleteZenzSurrogateEdges(NSString *text) {
 #pragma mark ControllerCallback
 - (void)sendCommand:(const SessionCommand &)command {
   [self refreshSecureInputState];
+  if (mozc::commands::GetRendererCallbackKind(command.type()) ==
+      mozc::commands::RendererCallbackKind::kUnsupported) {
+    return;
+  }
   const uint64_t rendererCallbackEpoch = rendererCommandFocusEpoch_;
   // Candidate renderer commands are only meaningful for the output that is
   // currently owned by this active domain.  Epoch transitions clear this

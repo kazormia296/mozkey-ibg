@@ -57,7 +57,7 @@ class SourceGateTest(unittest.TestCase):
         self.assertFalse(source_gate.is_runtime_file(Path("src/zenz_scorer/foo_test_helper.cc")))
         self.assertTrue(source_gate.is_runtime_file(Path("src/mac/foo.mm")))
 
-    def test_windows_entrypoint_excluded_but_macos_entrypoint_scanned(self):
+    def test_shared_linux_windows_entrypoint_excluded_but_macos_scanned(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for folder in source_gate.ROOTS:
@@ -79,6 +79,7 @@ class SourceGateTest(unittest.TestCase):
             build.write_text('''mozc_cc_binary(
     name = "mozc_zenz_scorer",
     srcs = select({
+        "@platforms//os:linux": ["main.cc"],
         "@platforms//os:macos": ["main_posix.cc"],
         "@platforms//os:windows": ["main.cc", "header.h"],
     }),
@@ -91,6 +92,36 @@ class SourceGateTest(unittest.TestCase):
                 '"@platforms//os:macos": ["main.cc"]'), encoding="utf-8")
             violations, _ = source_gate.check_source(root)
             self.assertTrue(any("entrypoint contract missing" in v for v in violations))
+
+    def test_linux_production_scorer_uses_fork_entrypoint(self):
+        valid = """mozc_cc_binary(
+    name = "mozc_zenz_scorer",
+    srcs = select({
+        "@platforms//os:linux": ["main.cc"],
+        "@platforms//os:macos": ["main_posix.cc"],
+        "@platforms//os:windows": ["main.cc", "header.h"],
+    }),
+)
+"""
+        self.assertIsNotNone(
+            source_gate.ENTRYPOINT_CONTRACT.search(valid)
+        )
+
+        wrong_linux = valid.replace(
+            '"@platforms//os:linux": ["main.cc"]',
+            '"@platforms//os:linux": ["main_posix.cc"]',
+        )
+        self.assertIsNone(
+            source_gate.ENTRYPOINT_CONTRACT.search(wrong_linux)
+        )
+
+        wrong_macos = valid.replace(
+            '"@platforms//os:macos": ["main_posix.cc"]',
+            '"@platforms//os:macos": ["main.cc"]',
+        )
+        self.assertIsNone(
+            source_gate.ENTRYPOINT_CONTRACT.search(wrong_macos)
+        )
 
     def test_contract_breaks_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -4,7 +4,8 @@ Mozkey IbG is installed and registered as a product distinct from the upstream
 Mozkey fork. The public slug is `mozkey-ibg`, the logical prefix is
 `MozkeyIbG`, and the user-facing short name is **Mozkey IbG**.
 
-This identity split intentionally does not migrate profiles, registrations, or
+Other than the narrowly scoped Windows Zenz feedback migration documented
+below, this identity split does not migrate profiles, registrations, or
 installation state from earlier development builds. Mozkey IbG has not had a
 formal release, so installers only own the new identifiers listed here.
 
@@ -14,9 +15,9 @@ formal release, so installers only own the new identifiers listed here.
 | --- | --- | --- | --- |
 | Release asset | `mozkey-ibg-vX.Y.Z-*`, `mozkey-ibg_*`, `mozkey-ibg-*` | `MozkeyIbG_vX.Y.Z_*.msi` | `MozkeyIbG_vX.Y.Z_macos_arm64.pkg` |
 | Install root | `/usr/lib/mozkey-ibg` | `Program Files (x86)/MozkeyIbG` | `/Library/Input Methods/MozkeyIbG.app` |
-| User profile | `$XDG_CONFIG_HOME/mozkey-ibg` or `~/.mozkey-ibg` | `%LOCALAPPDATA%/Mozkey IbG` and `AppData/LocalLow/MozkeyIbG` feedback | `Application Support/MozkeyIbG` |
+| User profile | `$XDG_CONFIG_HOME/mozkey-ibg` or `~/.mozkey-ibg` | `%USERPROFILE%/AppData/LocalLow/Mozkey IbG` | `Application Support/MozkeyIbG` |
 | Grimodex consumer | `fcitx5-mozkey-ibg` | `tsf-mozkey-ibg` | `imkit-mozkey-ibg` |
-| Runtime namespace | `mozkey-ibg.event.*`, `/tmp/.mozkey-ibg.*`, `.mozkey-ibg_zenz_*` | `Local\\MozkeyIbG.*`, `\\\\.\\pipe\\mozkey-ibg.*`, `\\\\.\\pipe\\mozkey-ibg_zenz_scorer` | `MozkeyIbG.event.*`, `io.github.kazormia296.mozkey-ibg.*`, `.mozkey-ibg_zenz_*` |
+| Runtime namespace | `mozkey-ibg.event.*`, `/tmp/.mozkey-ibg.*`, `~/.mozkey-ibg_zenz_scorer_pipe` | `Local\\MozkeyIbG.*`, `\\\\.\\pipe\\mozkey-ibg.*`, `\\\\.\\pipe\\mozkey-ibg_zenz_scorer` | `MozkeyIbG.event.*`, `io.github.kazormia296.mozkey-ibg.*`, `.mozkey-ibg_zenz_*` |
 
 ## Linux
 
@@ -29,6 +30,8 @@ formal release, so installers only own the new identifiers listed here.
 - Profile: `$XDG_CONFIG_HOME/mozkey-ibg`, otherwise `~/.config/mozkey-ibg`; an
   existing `~/.mozkey-ibg` is honoured first.
 - Named events: `mozkey-ibg.event.*`. Abstract IPC sockets: `/tmp/.mozkey-ibg.*`.
+- Production Zenz uses `~/.mozkey-ibg_zenz_scorer_pipe`; the experimental
+  upstream v1.2.0 XDG endpoint `$XDG_RUNTIME_DIR/mozkey-ibg-zenz` is not used.
 - Optional IBus frontend (`//unix:package`, not part of the released Linux
   packages): component file `/usr/share/ibus/component/mozkey-ibg.xml`,
   component name `io.github.kazormia296.IBus.MozkeyIbG`, engine binary
@@ -59,8 +62,15 @@ it shares nothing with either upstream Mozkey or distribution Mozc. See
 - Startup entry: `Mozkey IbG Prelauncher`.
 - Firewall rules: `Mozkey IbG Offline - ...`.
 - Renderer callback messages: `mozkeyibg.renderer.message`,
-  `mozkeyibg.renderer.highlight.message`, `mozkeyibg.renderer.submit.message`.
+  `mozkeyibg.renderer.highlight.message`, `mozkeyibg.renderer.submit.message`,
+  `mozkeyibg.renderer.pin.message`.
 - Default-IME override backup: `HKCU\Software\Grimodex\MozkeyIbG\DefaultImeOverrideBackup`.
+- Zenz feedback is stored in `%USERPROFILE%\AppData\LocalLow\Mozkey IbG\zenz_feedback.tsv`.
+  A process attempts migration once, when it first selects a writable profile
+  directory: when this default profile is active and the destination file is
+  absent, it copies
+  `%USERPROFILE%\AppData\LocalLow\MozkeyIbG\zenz_feedback.tsv` without
+  overwriting and retains the old file. Missing legacy data is a normal case.
 
 All TSF auxiliary GUIDs are also fork-specific. Windows executable basenames
 remain upstream-compatible, but they are installed below `Program Files (x86)/MozkeyIbG`

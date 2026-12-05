@@ -22,6 +22,13 @@
 #endif  // TARGET_OS_OSX
 #endif  // __APPLE__
 
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <utility>
+
+#include "absl/time/time.h"
+#include "session/zenz_linux_scorer_launch_manager.h"
+#endif  // __linux__ && !__ANDROID__
+
 #include "session/zenz_live_corrector.h"
 #include "session/zenz_named_pipe_client.h"
 #include "session/zenz_unix_socket_client.h"
@@ -82,7 +89,11 @@ bool LaunchMacZenzScorer() {
   });
 
   size_t pid = 0;
-  if (!Process::SpawnProcess(scorer_path, "", &pid)) {
+  // The converter may concurrently create IPC descriptors and set CLOEXEC
+  // afterwards. Do not let the scorer inherit those transient descriptors.
+  if (!Process::SpawnProcessWithFileDescriptorPolicy(
+          scorer_path, "", &pid,
+          Process::FileDescriptorPolicy::kStandardStreamsOnly)) {
     LOG(ERROR) << "Failed to launch the bundled Zenz scorer";
     return false;
   }
@@ -97,12 +108,46 @@ bool LaunchMacZenzScorer() {
 
 #endif  // __APPLE__ && TARGET_OS_OSX
 
+#if defined(__linux__) && !defined(__ANDROID__)
+// The upstream transport is retained behind this explicit test seam.
+std::unique_ptr<ZenzClient> MakeLinuxZenzClient(
+    std::string socket_path,
+    std::shared_ptr<ZenzLinuxScorerLaunchManager> manager) {
+  return std::make_unique<ZenzUnixSocketClient>(
+      std::move(socket_path),
+      [manager = std::move(manager)](
+          const ZenzUnixSocketClient::CancelCheck& is_cancelled) {
+        return manager->RequestLaunch(is_cancelled);
+      },
+      absl::Seconds(15));
+}
+
+#endif  // __linux__ && !__ANDROID__
+
 }  // namespace
+
+#if defined(__linux__) && !defined(__ANDROID__)
+namespace internal {
+
+std::unique_ptr<ZenzClient> CreateLinuxZenzClientForTest(
+    std::string socket_path, std::string launcher_path) {
+  // This seam is used only by explicit, private-runtime tests. Production
+  // CreateZenzClient never reads a user-supplied executable override.
+  return MakeLinuxZenzClient(
+      std::move(socket_path),
+      std::make_shared<ZenzLinuxScorerLaunchManager>(
+          std::move(launcher_path)));
+}
+
+}  // namespace internal
+#endif  // __linux__ && !__ANDROID__
 
 std::unique_ptr<ZenzClient> CreateZenzClient() {
 #if defined(__APPLE__) && TARGET_OS_OSX
   return std::make_unique<ZenzUnixSocketClient>(
       ::mozc::zenz::GetZenzUnixSocketPath(), &LaunchMacZenzScorer);
+#elif defined(__linux__) && !defined(__ANDROID__)
+  return std::make_unique<ZenzNamedPipeClient>();
 #else
   return std::make_unique<ZenzNamedPipeClient>();
 #endif  // __APPLE__ && TARGET_OS_OSX

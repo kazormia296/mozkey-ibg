@@ -52,6 +52,7 @@
 #include "protocol/renderer_callback_provenance.h"
 #include "protocol/renderer_command.pb.h"
 #include "renderer/renderer_interface.h"
+#include "renderer/pin_callback_token.h"
 #include "renderer/renderer_style_config.h"
 
 #ifdef _WIN32
@@ -100,14 +101,21 @@ class RendererServerSendCommand : public client::SendCommandInterface {
   bool SendCommand(const mozc::commands::SessionCommand& command,
                    mozc::commands::Output* output) override {
 #ifdef _WIN32
-    // Upstream v1.0.0 added SUBMIT_CANDIDATE (suggestion mouse commit) to the
-    // renderer callback channel.  The fork transports the callback provenance
-    // token in WPARAM, so each supported command type has its own registered
-    // message instead of carrying the type in WPARAM.
+    const bool is_pin_command =
+        command.type() == commands::SessionCommand::PIN_CANDIDATE ||
+        command.type() == commands::SessionCommand::UNPIN_CANDIDATE;
+    // Selection, highlight, and submit use fork-named messages with the
+    // provenance token in WPARAM; pin callbacks carry an upstream fingerprint.
     const commands::RendererCallbackKind callback_kind =
         commands::GetRendererCallbackKind(command.type());
-    if (callback_kind == commands::RendererCallbackKind::kUnsupported) {
+    if (!is_pin_command &&
+        callback_kind == commands::RendererCallbackKind::kUnsupported) {
       // Unsupported command.
+      return false;
+    }
+    if (is_pin_command &&
+        (!command.has_id() || !command.has_text() || command.text().empty() ||
+         !command.has_pin_reading() || command.pin_reading().empty())) {
       return false;
     }
 
@@ -125,28 +133,45 @@ class RendererServerSendCommand : public client::SendCommandInterface {
     }
     const UINT_PTR callback_token =
         static_cast<UINT_PTR>(command.renderer_callback_token());
-    const wchar_t* message_name = nullptr;
-    switch (callback_kind) {
-      case commands::RendererCallbackKind::kSelect:
-        message_name = kMessageReceiverMessageName;
-        break;
-      case commands::RendererCallbackKind::kHighlight:
-        message_name = kMessageReceiverHighlightMessageName;
-        break;
-      case commands::RendererCallbackKind::kSubmit:
-        message_name = kMessageReceiverSubmitMessageName;
-        break;
-      case commands::RendererCallbackKind::kUnsupported:
-        return false;
+    const wchar_t* message_name = is_pin_command
+                                     ? kPinCallbackMessageName
+                                     : kMessageReceiverMessageName;
+    if (!is_pin_command) {
+      switch (callback_kind) {
+        case commands::RendererCallbackKind::kSelect:
+          message_name = kMessageReceiverMessageName;
+          break;
+        case commands::RendererCallbackKind::kHighlight:
+          message_name = kMessageReceiverHighlightMessageName;
+          break;
+        case commands::RendererCallbackKind::kSubmit:
+          message_name = kMessageReceiverSubmitMessageName;
+          break;
+        case commands::RendererCallbackKind::kPin:
+          return false;
+        case commands::RendererCallbackKind::kUnsupported:
+          return false;
+      }
     }
     UINT mozc_msg = ::RegisterWindowMessageW(message_name);
     if (mozc_msg == 0) {
       LOG(ERROR) << "RegisterWindowMessage failed: " << ::GetLastError();
       return false;
     }
-    const WPARAM token = static_cast<WPARAM>(callback_token);
-    const LPARAM id = static_cast<LPARAM>(command.id());
-    if (!::PostMessageW(target, mozc_msg, token, id)) {
+    WPARAM wparam = static_cast<WPARAM>(callback_token);
+    LPARAM lparam = static_cast<LPARAM>(command.id());
+    if (is_pin_command) {
+      // Windows messages transport only integers. The TSF recipient will
+      // reconstruct user text from its last visible candidate snapshot and
+      // accept it only when the snapshot fingerprint matches this callback.
+      const PinCallbackMessage packed = PackPinCallback(
+          command.renderer_callback_token(),
+          static_cast<uint32_t>(command.type()), command.id(),
+          command.pin_reading(), command.text());
+      wparam = static_cast<WPARAM>(packed.wparam);
+      lparam = static_cast<LPARAM>(packed.lparam);
+    }
+    if (!::PostMessageW(target, mozc_msg, wparam, lparam)) {
       LOG(ERROR) << "PostMessage failed: " << ::GetLastError();
       return false;
     }

@@ -48,6 +48,7 @@
 #include "client/client_interface.h"
 #include "protocol/commands.pb.h"
 #include "protocol/renderer_callback_provenance.h"
+#include "renderer/pin_callback_token.h"
 #include "win32/base/conversion_mode_util.h"
 #include "win32/base/deleter.h"
 #include "win32/base/input_state.h"
@@ -1792,6 +1793,52 @@ bool TipEditSession::OnRendererCallbackAsync(TipTextService* text_service,
   command.set_id(candidate_id);
   return OnSessionCommandAsync(text_service, context, command,
                                renderer_domain,
+                               output_generation,
+                               /*expected_output_application_generation=*/0,
+                               /*expected_composition_generation=*/0);
+}
+
+bool TipEditSession::OnRendererPinCallbackAsync(
+    TipTextService* text_service, ITfContext* context,
+    uint32_t callback_wparam, uint32_t callback_lparam,
+    uint64_t renderer_callback_token,
+    uint64_t renderer_focus_epoch, int32_t renderer_focus_revision,
+    uint64_t output_generation) {
+  const TsfFocusSnapshot renderer_domain = {
+      .focus_epoch = renderer_focus_epoch,
+      .focus_revision = renderer_focus_revision,
+  };
+  if (!IsContextFocusedForSnapshot(text_service, context, renderer_domain,
+                                   /*require_nonsecure=*/true)) {
+    return false;
+  }
+  const std::shared_ptr<TipPrivateContext> private_context =
+      text_service->GetPrivateContext(context);
+  if (!private_context ||
+      !private_context->IsLastOutputForFocusDomainAndGeneration(
+          renderer_focus_epoch, renderer_focus_revision, output_generation)) {
+    return false;
+  }
+
+  const Output& snapshot = private_context->last_output();
+  if (!snapshot.has_candidate_window()) {
+    return false;
+  }
+  const renderer::PinCallbackMessage payload = {callback_wparam,
+                                                callback_lparam};
+  const auto* matched = renderer::FindUniquePinCallbackCandidate(
+      snapshot.candidate_window(), payload, renderer_callback_token);
+  if (matched == nullptr) {
+    return false;
+  }
+
+  const auto type = static_cast<CommandType>(payload.wparam & 0xFFU);
+  SessionCommand command;
+  command.set_type(type);
+  command.set_id(matched->id());
+  command.set_pin_reading(snapshot.candidate_window().pin_reading());
+  command.set_text(matched->value());
+  return OnSessionCommandAsync(text_service, context, command, renderer_domain,
                                output_generation,
                                /*expected_output_application_generation=*/0,
                                /*expected_composition_generation=*/0);

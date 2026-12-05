@@ -172,12 +172,15 @@ mozc_cc_test(
     deps = [
         ":rewriter_interface",
         ":zenz_feedback_candidate_rewriter",
+        "//base:system_util",
+        "//base/file:temp_dir",
         "//converter:attribute",
         "//converter:segments",
         "//protocol:config_cc_proto",
         "//request:conversion_request",
         "//session:zenz_feedback_store",
         "//testing:gunit_main",
+        "//testing:mozctest",
     ],
 )
 
@@ -490,6 +493,7 @@ mozc_cc_library(
         "//base:japanese_util",
         "//base:util",
         "//composer",
+        "//composer:english_input_exceptions",
         "//converter:attribute",
         "//converter:segments",
         "//dictionary:dictionary_interface",
@@ -709,11 +713,15 @@ mozc_cc_library(
     deps = [
         ":rewriter_interface",
         "//base:util",
+        "//composer",
+        "//composer:english_input_exceptions",
         "//converter:attribute",
         "//converter:segments",
         "//dictionary:pos_matcher",
         "//protocol:commands_cc_proto",
+        "//protocol:config_cc_proto",
         "//request:conversion_request",
+        "//transliteration",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
@@ -728,15 +736,19 @@ mozc_cc_test(
     deps = [
         ":english_variants_rewriter",
         ":rewriter_interface",
+        "//composer",
+        "//composer:table",
         "//converter:attribute",
         "//converter:segments",
         "//data_manager/testing:mock_data_manager",
         "//dictionary:pos_matcher",
         "//protocol:commands_cc_proto",
+        "//protocol:config_cc_proto",
         "//request:conversion_request",
         "//testing:gunit_main",
         "//testing:mozctest",
         "//testing:test_peer",
+        "//transliteration",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -1428,6 +1440,7 @@ mozc_cc_test(
     deps = [
         ":rewriter_interface",
         ":usage_rewriter",
+        "//base:bits",
         "//base/container:serialized_string_array",
         "//base/container:tuple",
         "//config:config_handler",
@@ -1550,6 +1563,39 @@ mozc_cc_test(
 )
 
 mozc_cc_library(
+    name = "external_dictionary_rewriter",
+    srcs = ["external_dictionary_rewriter.cc"],
+    hdrs = ["external_dictionary_rewriter.h"],
+    deps = [
+        ":rewriter_interface",
+        "//converter:attribute",
+        "//converter:segments",
+        "//dictionary:external_dictionary_manager",
+        "//protocol:commands_cc_proto",
+        "//request:conversion_request",
+    ],
+)
+
+mozc_cc_test(
+    name = "external_dictionary_rewriter_test",
+    size = "small",
+    srcs = ["external_dictionary_rewriter_test.cc"],
+    deps = [
+        ":external_dictionary_rewriter",
+        "//base:file_util",
+        "//base/file:temp_dir",
+        "//converter:attribute",
+        "//converter:segments",
+        "//dictionary:external_dictionary_manager",
+        "//protocol:commands_cc_proto",
+        "//protocol:config_cc_proto",
+        "//request:conversion_request",
+        "//testing:gunit_main",
+        "//testing:mozctest",
+    ],
+)
+
+mozc_cc_library(
     name = "rewriter",
     srcs = [
         "rewriter.cc",
@@ -1571,6 +1617,7 @@ mozc_cc_library(
         ":emoticon_rewriter",
         ":english_variants_rewriter",
         ":environmental_filter_rewriter",
+        ":external_dictionary_rewriter",
         ":focus_candidate_rewriter",
         ":fortune_rewriter",
         ":ivs_variants_rewriter",
@@ -1614,11 +1661,14 @@ mozc_cc_test(
     deps = [
         "rewriter",
         ":rewriter_interface",
+        "//base:file_util",
+        "//base/file:temp_dir",
         "//config:character_form_manager",
         "//converter:attribute",
         "//converter:inner_segment",
         "//converter:segments",
         "//data_manager/testing:mock_data_manager",
+        "//dictionary:external_dictionary_manager",
         "//engine:modules",
         "//protocol:config_cc_proto",
         "//request:conversion_request",

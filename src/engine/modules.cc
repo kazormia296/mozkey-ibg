@@ -87,6 +87,11 @@ absl::Status Modules::Init(std::unique_ptr<const DataManager> data_manager) {
   RETURN_IF_NULL(data_manager);
   data_manager_ = std::move(data_manager);
 
+  if (!external_dictionary_manager_) {
+    external_dictionary_manager_ =
+        std::make_shared<dictionary::ExternalDictionaryManager>();
+  }
+
   if (!pos_matcher_) {
     pos_matcher_ = std::make_unique<dictionary::PosMatcher>(
         data_manager_->GetPosMatcherData());
@@ -142,9 +147,12 @@ absl::Status Modules::Init(std::unique_ptr<const DataManager> data_manager) {
   }
   connector_ = *std::move(status_or_connector);
 
-  segmenter_ =
-      make_unique_from_tuples<Segmenter>(data_manager_->GetSegmenterData());
-  RETURN_IF_NULL(segmenter_);
+  absl::StatusOr<std::unique_ptr<Segmenter>> status_or_segmenter =
+      Segmenter::Create(data_manager_->GetSegmenterData());
+  if (!status_or_segmenter.ok()) {
+    return std::move(status_or_segmenter).status();
+  }
+  segmenter_ = *std::move(status_or_segmenter);
 
   pos_group_ = std::make_unique<PosGroup>(data_manager_->GetPosGroupData());
   RETURN_IF_NULL(pos_group_);

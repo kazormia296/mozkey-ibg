@@ -77,4 +77,4 @@ ENGINE_VERSION = 25
 # data set file.  DATA_VERSION can be incremented without updating
 # ENGINE_VERSION as long as it's compatible with the engine.
 # This version should be reset to 0 when ENGINE_VERSION is incremented.
-DATA_VERSION = 0
+DATA_VERSION = 1

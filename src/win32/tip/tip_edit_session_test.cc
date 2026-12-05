@@ -8,6 +8,7 @@
 #include <optional>
 
 #include "protocol/commands.pb.h"
+#include "renderer/pin_callback_token.h"
 #include "testing/gunit.h"
 
 namespace mozc::win32::tsf {
@@ -64,6 +65,24 @@ TEST(TipEditSessionTest, BoundsDeletionBeforeSyntheticBackspaceFallback) {
   deletion_range.set_length(
       static_cast<int32_t>(kMaxTsfDeletionLength + 1));
   EXPECT_FALSE(GetValidPrecedingDeletionLength(deletion_range).has_value());
+}
+
+TEST(TipEditSessionTest, RejectsPinCallbackWithWrongRendererToken) {
+  commands::CandidateWindow window;
+  window.set_category(commands::CONVERSION);
+  window.set_pin_reading("こうしょう");
+  auto* candidate = window.add_candidate();
+  candidate->set_id(7);
+  candidate->set_value("考証");
+  candidate->set_pin_eligible(true);
+
+  constexpr uint64_t kRendererCallbackToken = 41;
+  const renderer::PinCallbackMessage forged = renderer::PackPinCallback(
+      kRendererCallbackToken + 1, commands::SessionCommand::PIN_CANDIDATE, 7,
+      "こうしょう", "考証");
+  EXPECT_EQ(renderer::FindUniquePinCallbackCandidate(
+                window, forged, kRendererCallbackToken),
+            nullptr);
 }
 
 }  // namespace

@@ -113,6 +113,13 @@ class TipEditSession {
                                       uint64_t renderer_focus_epoch,
                                       int32_t renderer_focus_revision,
                                       uint64_t output_generation);
+  // Begins an async edit session for a fingerprint-bound pin callback.
+  static bool OnRendererPinCallbackAsync(
+      TipTextService* text_service, ITfContext* context,
+      uint32_t callback_wparam, uint32_t callback_lparam,
+      uint64_t renderer_callback_token,
+      uint64_t renderer_focus_epoch, int32_t renderer_focus_revision,
+      uint64_t output_generation);
   // Handles a TSF UIElement callback bound to one immutable output.
   static bool OnUiElementCallbackAsync(
       TipTextService* text_service, ITfContext* context,

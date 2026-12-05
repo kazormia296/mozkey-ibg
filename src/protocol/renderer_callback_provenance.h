@@ -19,6 +19,9 @@ enum class RendererCallbackKind {
   // SUBMIT_CANDIDATE: commits a candidate that was never focused (mouse commit
   // of a passive suggestion). Validated like kSelect.
   kSubmit,
+  // Pin operations use a snapshot fingerprint on Windows and the renderer
+  // callback token on macOS; they need a separate Windows message.
+  kPin,
 };
 
 enum class RendererCallbackCandidateDisposition {
@@ -43,7 +46,7 @@ RendererCallbackKind GetRendererCallbackKind(
 // colliding registered-message identifiers are rejected.
 RendererCallbackKind GetRendererCallbackKindForMessage(
     uint32_t message, uint32_t select_message, uint32_t highlight_message,
-    uint32_t submit_message);
+    uint32_t submit_message, uint32_t pin_message);
 
 // Checks both capability freshness and whether the token can be transported
 // losslessly by the target ABI (for example, in a Windows WPARAM).
@@ -57,6 +60,13 @@ bool IsRendererCallbackProvenanceCurrent(
     const RendererCallbackProvenance& expected, uint64_t received_token,
     uint64_t current_focus_epoch, int32_t current_focus_revision,
     bool secure_input, uint64_t current_output_generation);
+
+// Checks the current focus and output domain for callbacks whose payload uses
+// all native message fields and cannot carry the renderer token.
+bool IsRendererCallbackGenerationCurrent(
+    const RendererCallbackProvenance& expected, uint64_t current_focus_epoch,
+    int32_t current_focus_revision, bool secure_input,
+    uint64_t current_output_generation);
 
 bool HasRendererCallbackCandidate(const Output& output, int32_t candidate_id);
 

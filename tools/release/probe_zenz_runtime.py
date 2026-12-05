@@ -207,7 +207,7 @@ def _probe_directories() -> Iterator[tuple[Path, Path]]:
 
     try:
         with tempfile.TemporaryDirectory(
-            prefix="mozkey-zenz-stage-"
+            prefix="mozkey-ibg-zenz-stage-"
         ) as stage_temporary, tempfile.TemporaryDirectory(
             prefix="mz-z-", dir=SHORT_RUNTIME_PARENT
         ) as runtime_temporary:
