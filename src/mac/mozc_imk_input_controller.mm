@@ -194,12 +194,12 @@ absl::string_view GetModeId(CompositionMode mode) {
 // using MACOS_BUNDLE_ID_PREFIX from config.bzl. Match only dictionary tools.
 bool ShouldSuppressLiveConversion(absl::string_view bundle_id) {
   return bundle_id ==
-             absl::string_view(
-                 MacUtil::GetLabelForSuffix("Tool.DictionaryCostInspector")) ||
-         bundle_id == absl::string_view(
-                          MacUtil::GetLabelForSuffix("Tool.DictionaryTool")) ||
-         bundle_id == absl::string_view(
-                          MacUtil::GetLabelForSuffix("Tool.WordRegisterDialog"));
+             absl::string_view(mozc::MacUtil::GetLabelForSuffix(
+                 "Tool.DictionaryCostInspector")) ||
+         bundle_id == absl::string_view(mozc::MacUtil::GetLabelForSuffix(
+                          "Tool.DictionaryTool")) ||
+         bundle_id == absl::string_view(mozc::MacUtil::GetLabelForSuffix(
+                          "Tool.WordRegisterDialog"));
 }
 
 bool CanOpenLink(absl::string_view bundle_id) {
@@ -1392,6 +1392,7 @@ NSString *TrimIncompleteZenzSurrogateEdges(NSString *text) {
   const int32_t position = GetRendererAnchorPosition(rendererCommand_.output());
   const bool hasLiveConversionReading =
       HasLiveConversionReading(rendererCommand_.output());
+  const bool hasPreedit = rendererCommand_.output().has_preedit();
 
   // Some applications throw an exception from
   // attributesForCharacterIndex:lineHeightRectangle:.
@@ -1427,7 +1428,7 @@ NSString *TrimIncompleteZenzSurrogateEdges(NSString *text) {
     // Ask for line fragments of the marked range, keeping the established
     // candidate anchor untouched. Some IMK hosts do not implement reliable
     // full-range geometry, so failure is an optional-data path.
-    if (useConversionStatusIndicator_ && output.has_preedit() &&
+    if (useConversionStatusIndicator_ && hasPreedit &&
         [composedString_ length] > 0) {
       @try {
         const NSRange marked = [[self client] markedRange];
@@ -1465,7 +1466,11 @@ NSString *TrimIncompleteZenzSurrogateEdges(NSString *text) {
               cursor = NSMaxRange(actual);
               complete = cursor == end;
             }
-            if (complete && std::isfinite(NSMinX(total)) &&
+            // The host calls above can move the focus domain, which clears
+            // |rendererCommand_|; never write geometry into a newer command.
+            if (complete &&
+                [self isCurrentNonSecureTextQueryEpoch:geometryEpoch] &&
+                std::isfinite(NSMinX(total)) &&
                 std::isfinite(NSMaxX(total)) &&
                 std::isfinite(NSMinY(total)) &&
                 std::isfinite(NSMaxY(total)) &&
@@ -1499,6 +1504,10 @@ NSString *TrimIncompleteZenzSurrogateEdges(NSString *text) {
         // The main renderer command and its anchor remain usable.
         DLOG(WARNING) << "Cannot obtain complete IMK preedit bounds: "
                       << [[exception name] UTF8String];
+      }
+      if (![self isCurrentNonSecureTextQueryEpoch:geometryEpoch]) {
+        [self clearCandidates];
+        return;
       }
     }
 

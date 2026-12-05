@@ -93,7 +93,6 @@ TEST(ZenzUnixSocketPathTest, ReturnsPlatformEndpoint) {
 #else
   // The endpoint must live in the Mozkey IbG namespace, never upstream's.
   EXPECT_EQ(directory.find("/tmp/mozkey-ibg_zenz_"), 0u);
-  EXPECT_EQ(directory.find("/tmp/mozc_zenz_"), 0);
 #endif
   EXPECT_EQ(socket_path, directory + "/scorer.sock");
   EXPECT_TRUE(IsValidZenzUnixSocketPath(socket_path));

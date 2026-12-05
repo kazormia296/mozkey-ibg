@@ -16262,7 +16262,7 @@ TEST_F(SessionTest, FailedUndoDoesNotCompensateZenzAcceptance) {
   InitSessionToPrecomposition(&session);
 
   config::Config config;
-  config::ConfigHandler::GetDefaultConfig(&config);
+  GetSessionTestConfig(&config);
   config.set_use_zenz_feedback_recording(true);
   config.set_use_zenz_mozc_history_learning(false);
   session.SetConfig(config);
