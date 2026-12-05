@@ -62,36 +62,13 @@ namespace mozc {
 namespace engine {
 namespace {
 
-bool IsSuppressibleCandidate(const Segment& segment, int candidate_index) {
-  // Keep the footer capability identical to EngineConverter: never advertise
-  // suppression if it would remove the last regular candidate.
-  if (candidate_index < 0 || !segment.is_valid_index(candidate_index) ||
-      segment.candidates_size() <= 1) {
-    return false;
-  }
-  const converter::Candidate& candidate = segment.candidate(candidate_index);
-  if (candidate.key.empty() || candidate.value.empty()) {
-    return false;
-  }
-  if (candidate.attributes & converter::Attribute::COMMAND_CANDIDATE) {
-    return false;
-  }
-  // Mozkey IbG: keep in sync with EngineConverter. Project dictionary terms
-  // are never written to the global user dictionary.
-  if (candidate.ranking_constraints &
-      converter::RankingConstraint::PROJECT_DICTIONARY) {
-    return false;
-  }
-  return true;
-}
-
-CandidateDeletionAction GetCandidateDeletionActionWithProjectGuard(
+CandidateDeletionAction GetCandidateDeletionActionForOutput(
     const Segment& segment, int candidate_index,
     bool allow_last_candidate_suppression) {
   const CandidateDeletionAction action = GetCandidateDeletionAction(
       segment, candidate_index, allow_last_candidate_suppression);
   if (action == CandidateDeletionAction::kSuppress &&
-      !IsSuppressibleCandidate(segment, candidate_index)) {
+      IsProtectedFromSuppression(segment.candidate(candidate_index))) {
     return CandidateDeletionAction::kNone;
   }
   return action;
@@ -216,7 +193,7 @@ void FillAllCandidateWordsInternal(
     }
     const converter::Candidate& segment_candidate = segment.candidate(id);
     FillCandidateWord(segment_candidate, id, index, segment.key(),
-                      GetCandidateDeletionActionWithProjectGuard(
+                      GetCandidateDeletionActionForOutput(
                           segment, id, allow_last_candidate_suppression),
                       candidate_word_proto);
   }
@@ -244,7 +221,7 @@ void FillCandidate(const Segment& segment, const Candidate& candidate,
   // Set annotations
   commands::Annotation annotation;
   if (FillAnnotation(candidate_value,
-                     GetCandidateDeletionActionWithProjectGuard(
+                     GetCandidateDeletionActionForOutput(
                          segment, candidate.id(),
                          allow_last_candidate_suppression),
                      &annotation)) {

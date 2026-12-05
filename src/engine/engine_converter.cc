@@ -282,29 +282,6 @@ void PreferStandalonePostalLiteral(const composer::Composer& composer,
   }
 }
 
-bool IsSuppressibleCandidate(const Segment& segment, int candidate_index) {
-  // Desktop conversion requires at least one regular candidate per segment.
-  // Hiding the last regular candidate would make the next conversion invalid.
-  if (candidate_index < 0 || !segment.is_valid_index(candidate_index) ||
-      segment.candidates_size() <= 1) {
-    return false;
-  }
-  const converter::Candidate& candidate = segment.candidate(candidate_index);
-  if (candidate.key.empty() || candidate.value.empty()) {
-    return false;
-  }
-  if (candidate.attributes & converter::Attribute::COMMAND_CANDIDATE) {
-    return false;
-  }
-  // Mozkey IbG: session-scoped project dictionary terms must never be written
-  // to the global user dictionary, which is where suppression entries live.
-  if (candidate.ranking_constraints &
-      converter::RankingConstraint::PROJECT_DICTIONARY) {
-    return false;
-  }
-  return true;
-}
-
 #if defined(_WIN32) && defined(MOZC_LEFT_CONTEXT_DEBUG)
 std::wstring Utf8ToWideForDebug(absl::string_view s) {
   if (s.empty()) {
@@ -2203,31 +2180,22 @@ bool EngineConverter::DeleteOrSuppressCandidate(std::optional<int> id) {
   }
 
   const Segment& segment = segments_.conversion_segment(segment_index_);
-  const CandidateDeletionAction action = GetCandidateDeletionAction(
-      segment, *id, AllowsLastCandidateSuppression());
-  if (action == CandidateDeletionAction::kNone) {
-    return false;
+  switch (GetCandidateDeletionAction(segment, *id,
+                                     AllowsLastCandidateSuppression())) {
+    case CandidateDeletionAction::kDeleteHistory:
+      return converter_->DeleteCandidateFromHistory(
+          segments_, segments_.history_segments_size() + segment_index_, *id);
+    case CandidateDeletionAction::kSuppress: {
+      const converter::Candidate& candidate = segment.candidate(*id);
+      if (IsProtectedFromSuppression(candidate)) {
+        return false;
+      }
+      return converter_->AddSuppressionEntry(candidate.key, candidate.value);
+    }
+    case CandidateDeletionAction::kNone:
+      return false;
   }
-  // Preserve the existing meaning first: if this exact candidate has any
-  // deletable predictor/segment history, Ctrl+Del removes that history only.
-  // Suppression is a fallback only when no history entry could be deleted.
-  if (action == CandidateDeletionAction::kDeleteHistory &&
-      converter_->DeleteCandidateFromHistory(
-          segments_, segments_.history_segments_size() + segment_index_, *id)) {
-    return true;
-  }
-
-  if (!IsSuppressibleCandidate(segment, *id)) {
-    return false;
-  }
-  // Mozkey IbG: a typing-correction alternative is keyed by the corrected
-  // reading of a scratch conversion.  Suppressing it would hide the correctly
-  // spelled word for its own reading, not the correction that was rejected.
-  if (FindTypingCorrectionAlternative(segment_index_, *id) != nullptr) {
-    return false;
-  }
-  const converter::Candidate& candidate = segment.candidate(*id);
-  return converter_->AddSuppressionEntry(candidate.key, candidate.value);
+  return false;
 }
 
 void EngineConverter::SegmentFocusInternal(size_t index) {

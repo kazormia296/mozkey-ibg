@@ -22,6 +22,14 @@ inline bool HasDeletableHistory(const converter::Candidate& candidate) {
           converter::Attribute::USER_SEGMENT_HISTORY_REWRITER);
 }
 
+// Keep scoped project entries and generated corrections out of global hides.
+inline bool IsProtectedFromSuppression(
+    const converter::Candidate& candidate) {
+  return (candidate.attributes & converter::Attribute::TYPING_CORRECTION) ||
+         (candidate.ranking_constraints &
+          converter::RankingConstraint::PROJECT_DICTIONARY);
+}
+
 // Determine the action advertised for the displayed candidate. Keep history
 // deletion distinct from suppression, even if the requested mutation fails.
 inline CandidateDeletionAction GetCandidateDeletionAction(

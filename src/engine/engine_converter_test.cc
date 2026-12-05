@@ -691,6 +691,53 @@ TEST_F(EngineConverterTest,
   EXPECT_FALSE(converter.DeleteOrSuppressCandidate(0));
 }
 
+TEST_F(EngineConverterTest,
+       CandidateDeleteProtectsProjectAndTypingCorrectionCandidates) {
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter, request_, config_);
+
+  Segments segments;
+  Segment* segment = segments.add_segment();
+  segment->set_key("あい");
+  converter::Candidate* project_candidate = segment->add_candidate();
+  project_candidate->key = "あい";
+  project_candidate->content_key = project_candidate->key;
+  project_candidate->value = "プロジェクト辞書";
+  project_candidate->content_value = project_candidate->value;
+  project_candidate->attributes = converter::Attribute::NO_LEARNING |
+                                 converter::Attribute::NO_MODIFICATION;
+  project_candidate->ranking_constraints =
+      converter::RankingConstraint::PROJECT_DICTIONARY;
+  converter::Candidate* correction_candidate = segment->add_candidate();
+  correction_candidate->key = "あい";
+  correction_candidate->content_key = correction_candidate->key;
+  correction_candidate->value = "入力訂正";
+  correction_candidate->content_value = correction_candidate->value;
+  correction_candidate->attributes = converter::Attribute::TYPING_CORRECTION;
+
+  EXPECT_CALL(*mock_converter, StartPrediction(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(segments), Return(true)));
+  composer_->InsertCharacterPreedit("あい");
+  ASSERT_TRUE(converter.Suggest(*composer_, Context::default_instance()));
+
+  commands::Output output;
+  converter.FillOutput(*composer_, &output);
+  ASSERT_EQ(output.candidate_window().candidate_size(), 2);
+  EXPECT_FALSE(
+      output.candidate_window().candidate(0).annotation().suppressible());
+  EXPECT_FALSE(
+      output.candidate_window().candidate(1).annotation().suppressible());
+  ASSERT_EQ(output.all_candidate_words().candidates_size(), 2);
+  EXPECT_FALSE(
+      output.all_candidate_words().candidates(0).annotation().suppressible());
+  EXPECT_FALSE(
+      output.all_candidate_words().candidates(1).annotation().suppressible());
+  EXPECT_CALL(*mock_converter, DeleteCandidateFromHistory(_, _, _)).Times(0);
+  EXPECT_CALL(*mock_converter, AddSuppressionEntry(_, _)).Times(0);
+  EXPECT_FALSE(converter.DeleteOrSuppressCandidate(0));
+  EXPECT_FALSE(converter.DeleteOrSuppressCandidate(1));
+}
+
 TEST_F(EngineConverterTest, CandidateDeleteLastSuggestionReturnsToComposition) {
   auto mock_converter = std::make_shared<MockConverter>();
   EngineConverter converter(mock_converter, request_, config_);

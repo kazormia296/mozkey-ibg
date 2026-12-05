@@ -5371,7 +5371,7 @@ TEST_F(SessionTest, CandidateOnlyEnglishAllowsJapaneseLiveConversion) {
     SessionTestPeer peer(session);
     InitSessionToPrecomposition(&session);
     config::Config config;
-    config::ConfigHandler::GetDefaultConfig(&config);
+    GetSessionTestConfig(&config);
     config.set_use_live_conversion(false);
     config.set_use_zenz_live_correction(false);
     config.set_auto_switch_composition_mode(false);
@@ -28359,7 +28359,7 @@ TEST_F(SessionTest, ZenzGeographicProtectionSwitch) {
     SessionTestPeer peer(session);
     InitSessionToPrecomposition(&session);
     config::Config config;
-    config::ConfigHandler::GetDefaultConfig(&config);
+    GetSessionTestConfig(&config);
     config.set_use_live_conversion(false);
     config.set_live_conversion_min_key_length(1);
     config.set_use_zenz_live_correction(true);
@@ -28503,7 +28503,7 @@ TEST_F(SessionTest, ZenzUserDictionaryProtectionSources) {
     InitSessionToPrecomposition(&session);
 
     config::Config config;
-    config::ConfigHandler::GetDefaultConfig(&config);
+    GetSessionTestConfig(&config);
     config.set_use_live_conversion(false);
     config.set_live_conversion_min_key_length(1);
     config.set_use_zenz_live_correction(true);
