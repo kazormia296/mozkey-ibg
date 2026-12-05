@@ -178,6 +178,29 @@ mozc_cc_library(
 )
 
 mozc_cc_library(
+    name = "pin_callback_token",
+    hdrs = ["pin_callback_token.h"],
+    deps = [
+        "//protocol:candidate_window_cc_proto",
+        "//protocol:commands_cc_proto",
+    ],
+    visibility = [
+        "//renderer:__pkg__",
+        "//win32/tip:__pkg__",
+    ],
+)
+
+mozc_cc_test(
+    name = "pin_callback_token_test",
+    size = "small",
+    srcs = ["pin_callback_token_test.cc"],
+    deps = [
+        ":pin_callback_token",
+        "//testing:gunit_main",
+    ],
+)
+
+mozc_cc_library(
     name = "renderer_server",
     srcs = ["renderer_server.cc"],
     hdrs = ["renderer_server.h"],
@@ -185,6 +208,7 @@ mozc_cc_library(
     tags = ["nowin"],
     visibility = ["//renderer:__subpackages__"],
     deps = [
+        ":pin_callback_token",
         ":renderer_interface",
         ":renderer_style_config",
         "//base:const",
@@ -372,7 +396,10 @@ mozc_cc_library(
         ":renderer_style_data",
     ],
     hdrs = ["renderer_style_handler.h"],
-    visibility = ["//renderer:__subpackages__"],
+    visibility = [
+        "//gui/config_dialog:__pkg__",
+        "//renderer:__subpackages__",
+    ],
     deps = [
         "//base:protobuf_util",
         "//base:text_normalizer",
@@ -583,6 +610,7 @@ mozc_objc_library(
         "//mac:common",
         "//protocol:candidate_window_cc_proto",
         "//protocol:commands_cc_proto",
+        "//protocol:renderer_callback_provenance",
         "//protocol:renderer_cc_proto",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/strings",

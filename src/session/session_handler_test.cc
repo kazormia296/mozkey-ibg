@@ -47,6 +47,7 @@
 #include "absl/time/time.h"
 #include "base/clock.h"
 #include "base/clock_mock.h"
+#include "base/port.h"
 #include "config/config_handler.h"
 #include "data_manager/data_manager.h"
 #include "data_manager/testing/mock_data_manager.h"
@@ -56,6 +57,7 @@
 #include "engine/mock_data_engine_factory.h"
 #include "protocol/commands.pb.h"
 #include "protocol/config.pb.h"
+#include "protocol/engine_builder.pb.h"
 #include "session/keymap.h"
 #include "session/session_handler.h"
 #include "session/session_handler_test_util.h"
@@ -64,12 +66,35 @@
 #include "testing/mozctest.h"
 #include "testing/test_peer.h"
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#include <libproc.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <string_view>
+
+#include "ipc/macos_dictionary_cost_socket.h"
+#include "session/macos_dictionary_cost_service.h"
+#endif  // TARGET_OS_OSX
+#endif  // __APPLE__
+
 ABSL_DECLARE_FLAG(int32_t, max_session_size);
 ABSL_DECLARE_FLAG(int32_t, create_session_min_interval);
 ABSL_DECLARE_FLAG(int32_t, last_command_timeout);
 ABSL_DECLARE_FLAG(int32_t, last_create_session_timeout);
 
 namespace mozc {
+
+class EngineReloadAccessorTestPeer : public testing::TestPeer<SessionHandler> {
+ public:
+  explicit EngineReloadAccessorTestPeer(SessionHandler& handler)
+      : testing::TestPeer<SessionHandler>(handler) {}
+
+  PEER_METHOD(IsEngineReloadPathAllowed);
+};
 
 class KeyMapManagerAccessorTestPeer : public testing::TestPeer<SessionHandler> {
  public:
@@ -78,6 +103,7 @@ class KeyMapManagerAccessorTestPeer : public testing::TestPeer<SessionHandler> {
 
   PEER_VARIABLE(key_map_manager_);
   PEER_VARIABLE(session_map_);
+  PEER_METHOD(MaybeUpdateConfig);
 };
 
 namespace {
@@ -460,6 +486,156 @@ TEST_F(SessionHandlerTest, ElapsedTimeTest) {
   Clock::SetClockForUnitTest(nullptr);
 }
 
+TEST_F(SessionHandlerTest, CompareAndSetConfigRoundTrip) {
+  SessionHandler handler(CreateMockDataEngine());
+  commands::Command read;
+  read.mutable_input()->set_type(commands::Input::GET_CONFIG);
+  ASSERT_TRUE(handler.EvalCommand(&read));
+  ASSERT_TRUE(read.output().has_config());
+  const config::Config initial = read.output().config();
+  config::Config pending = initial;
+  pending.set_use_emoji_conversion(!initial.use_emoji_conversion());
+  const auto save = [&](const config::Config& expected,
+                        const config::Config& requested) {
+    commands::Command command;
+    auto* input = command.mutable_input();
+    input->set_type(commands::Input::COMPARE_AND_SET_CONFIG);
+    *input->mutable_expected_config() = expected;
+    *input->mutable_config() = requested;
+    EXPECT_TRUE(handler.EvalCommand(&command));
+    EXPECT_EQ(command.output().error_code(), commands::Output::SESSION_SUCCESS);
+    return command.output();
+  };
+  const auto first = save(initial, pending);
+  ASSERT_EQ(first.config_update_result(), commands::Output::CONFIG_UPDATE_SUCCESS);
+  ASSERT_TRUE(first.has_config());
+  EXPECT_EQ(first.config().SerializeAsString(),
+            config::ConfigHandler::GetCopiedConfig().SerializeAsString());
+  const auto stale = save(initial, initial);
+  EXPECT_EQ(stale.config_update_result(), commands::Output::CONFIG_UPDATE_CONFLICT);
+  EXPECT_FALSE(stale.has_config());
+  const auto second = save(first.config(), initial);
+  ASSERT_EQ(second.config_update_result(), commands::Output::CONFIG_UPDATE_SUCCESS);
+  ASSERT_TRUE(second.has_config());
+  EXPECT_EQ(second.config().use_emoji_conversion(), initial.use_emoji_conversion());
+  EXPECT_EQ(second.config().SerializeAsString(),
+            config::ConfigHandler::GetCopiedConfig().SerializeAsString());
+
+  commands::Command malformed;
+  malformed.mutable_input()->set_type(commands::Input::COMPARE_AND_SET_CONFIG);
+  *malformed.mutable_input()->mutable_config() = pending;
+  EXPECT_TRUE(handler.EvalCommand(&malformed));
+  EXPECT_EQ(malformed.output().error_code(), commands::Output::SESSION_FAILURE);
+  EXPECT_EQ(config::ConfigHandler::GetCopiedConfig().SerializeAsString(),
+            second.config().SerializeAsString());
+}
+
+TEST_F(SessionHandlerTest, LegacyConfigFailurePreservesRuntimeAndSession) {
+  using config::ConfigHandler;
+  const std::string filename = ConfigHandler::GetConfigFileNameForTesting();
+  struct RestoreFilename {
+    std::string filename;
+    ~RestoreFilename() { ConfigHandler::SetConfigFileNameForTesting(filename); }
+  } restore{filename};
+  // ConfigFileStream explicitly rejects writes to system:// resources.
+  ConfigHandler::SetConfigFileNameForTesting(
+      "system://mozkey_config_save_failure_test.db");
+  SessionHandler handler(CreateMockDataEngine());
+  commands::Command save;
+  save.mutable_input()->set_type(commands::Input::SET_CONFIG);
+  auto* requested = save.mutable_input()->mutable_config();
+  *requested = ConfigHandler::GetCopiedConfig();
+  requested->set_incognito_mode(false);
+  requested->set_use_emoji_conversion(!requested->use_emoji_conversion());
+  ASSERT_TRUE(handler.EvalCommand(&save));
+  EXPECT_EQ(save.output().error_code(), commands::Output::SESSION_SUCCESS);
+  ASSERT_TRUE(save.output().has_config_update_result());
+  EXPECT_EQ(save.output().config_update_result(),
+            commands::Output::CONFIG_UPDATE_FAILED);
+  EXPECT_EQ(save.output().config().use_emoji_conversion(),
+            requested->use_emoji_conversion());
+  EXPECT_FALSE(ConfigHandler::GetCopiedConfig().incognito_mode());
+
+  // Exercise the same helper used after SEND_KEY and SEND_COMMAND with a
+  // synthetic mode-change output; the consumed key must not become a failure.
+  commands::Command mode;
+  mode.mutable_input()->set_type(commands::Input::SEND_KEY);
+  mode.mutable_output()->set_consumed(true);
+  *mode.mutable_output()->mutable_config() = ConfigHandler::GetCopiedConfig();
+  mode.mutable_output()->mutable_config()->set_incognito_mode(true);
+  KeyMapManagerAccessorTestPeer peer(handler);
+  peer.MaybeUpdateConfig(&mode);
+  EXPECT_TRUE(mode.output().consumed());
+  EXPECT_EQ(mode.output().error_code(), commands::Output::SESSION_SUCCESS);
+  ASSERT_TRUE(mode.output().has_config_update_result());
+  EXPECT_EQ(mode.output().config_update_result(),
+            commands::Output::CONFIG_UPDATE_FAILED);
+  EXPECT_TRUE(ConfigHandler::GetCopiedConfig().incognito_mode());
+  EXPECT_TRUE(mode.output().config().incognito_mode());
+}
+
+class ConfigApplyingMockEngine : public MockEngine {
+ public:
+  MOCK_METHOD(void, ApplyConfig,
+              (const config::Config&, const config::Config&), (override));
+};
+
+TEST_F(SessionHandlerTest, ConfigSaveDoesNotReloadUserData) {
+  auto engine = std::make_unique<ConfigApplyingMockEngine>();
+  auto* engine_ptr = engine.get();
+  EXPECT_CALL(*engine_ptr, Reload()).Times(0);
+  EXPECT_CALL(*engine_ptr, ReloadAndWait()).Times(0);
+  EXPECT_CALL(*engine_ptr, ApplyConfig(::testing::_, ::testing::_)).Times(2);
+  SessionHandler handler(std::move(engine));
+  const auto save = [&](commands::Input::CommandType type,
+                        const config::Config& expected,
+                        const config::Config& requested) {
+    commands::Command command;
+    auto* input = command.mutable_input();
+    input->set_type(type);
+    *input->mutable_config() = requested;
+    if (type == commands::Input::COMPARE_AND_SET_CONFIG) {
+      *input->mutable_expected_config() = expected;
+    }
+    EXPECT_TRUE(handler.EvalCommand(&command));
+    EXPECT_EQ(command.output().error_code(), commands::Output::SESSION_SUCCESS);
+    return command.output();
+  };
+  const config::Config initial = config::ConfigHandler::GetCopiedConfig();
+  config::Config changed = initial;
+  changed.set_use_emoji_conversion(!initial.use_emoji_conversion());
+  const auto first = save(commands::Input::COMPARE_AND_SET_CONFIG, initial,
+                          changed);
+  ASSERT_EQ(first.config_update_result(),
+            commands::Output::CONFIG_UPDATE_SUCCESS);
+  const auto unchanged = save(commands::Input::COMPARE_AND_SET_CONFIG,
+                              first.config(), first.config());
+  EXPECT_EQ(unchanged.config_update_result(),
+            commands::Output::CONFIG_UPDATE_SUCCESS);
+  const auto stale = save(commands::Input::COMPARE_AND_SET_CONFIG, initial,
+                          initial);
+  EXPECT_EQ(stale.config_update_result(),
+            commands::Output::CONFIG_UPDATE_CONFLICT);
+  commands::Command get;
+  get.mutable_input()->set_type(commands::Input::GET_CONFIG);
+  ASSERT_TRUE(handler.EvalCommand(&get));
+  EXPECT_EQ(get.output().config().SerializeAsString(),
+            first.config().SerializeAsString());
+
+  // The legacy accessor still applies settings, without reloading user data.
+  save(commands::Input::SET_CONFIG, first.config(), initial);
+  EXPECT_TRUE(::testing::Mock::VerifyAndClearExpectations(engine_ptr));
+  EXPECT_CALL(*engine_ptr, ApplyConfig(::testing::_, ::testing::_)).Times(0);
+  EXPECT_CALL(*engine_ptr, Reload()).WillOnce(Return(true));
+  EXPECT_CALL(*engine_ptr, ReloadAndWait()).WillOnce(Return(true));
+  commands::Command reload;
+  reload.mutable_input()->set_type(commands::Input::RELOAD);
+  EXPECT_TRUE(handler.EvalCommand(&reload));
+  commands::Command reload_wait;
+  reload_wait.mutable_input()->set_type(commands::Input::RELOAD_AND_WAIT);
+  EXPECT_TRUE(handler.EvalCommand(&reload_wait));
+}
+
 TEST_F(SessionHandlerTest, ConfigTest) {
   config::Config config = config::ConfigHandler::GetCopiedConfig();
   SessionHandler handler(CreateMockDataEngine());
@@ -562,6 +738,59 @@ TEST_F(SessionHandlerTest, UpdateComposition) {
     EXPECT_TRUE(handler.EvalCommand(&command));
     EXPECT_TRUE(command.output().consumed());
     EXPECT_EQ(command.output().preedit().segment(0).value(), "かん字");
+  }
+}
+
+TEST_F(SessionHandlerTest, SuppressLiveConversionIsSessionLocal) {
+  absl::SetFlag(&FLAGS_create_session_min_interval, 0);
+  config::Config config = config::ConfigHandler::GetCopiedConfig();
+  config.set_use_auto_conversion(false);
+  config.set_use_live_conversion(true);
+  ASSERT_TRUE(config::ConfigHandler::SetConfig(config));
+  SessionHandler handler(CreateMockDataEngine());
+
+  commands::Command create;
+  create.mutable_input()->set_type(commands::Input::CREATE_SESSION);
+  create.mutable_input()->mutable_capability()->set_suppress_live_conversion(
+      true);
+  ASSERT_TRUE(handler.EvalCommand(&create));
+  ASSERT_EQ(create.output().error_code(), commands::Output::SESSION_SUCCESS);
+  const uint64_t suppressed_id = create.output().id();
+  uint64_t normal_id = 0;
+  ASSERT_TRUE(CreateSession(handler, &normal_id));
+  ASSERT_NE(suppressed_id, normal_id);
+
+  KeyMapManagerAccessorTestPeer peer(handler);
+  auto* suppressed = peer.session_map_()->MutableLookup(suppressed_id);
+  auto* normal = peer.session_map_()->MutableLookup(normal_id);
+  ASSERT_NE(suppressed, nullptr);
+  ASSERT_NE(normal, nullptr);
+  ASSERT_NE(suppressed->get(), nullptr);
+  ASSERT_NE(normal->get(), nullptr);
+  EXPECT_FALSE((*suppressed)->context().GetConfig().use_live_conversion());
+  EXPECT_TRUE((*normal)->context().GetConfig().use_live_conversion());
+
+  // A per-key capability update must not erase the creation-time policy.
+  commands::Command key;
+  key.mutable_input()->set_id(suppressed_id);
+  key.mutable_input()->set_type(commands::Input::SEND_KEY);
+  key.mutable_input()->mutable_key()->set_special_key(commands::KeyEvent::ON);
+  key.mutable_input()->mutable_capability()->set_text_deletion(
+      commands::Capability::DELETE_PRECEDING_TEXT);
+  ASSERT_TRUE(handler.EvalCommand(&key));
+
+  // Reapply the global configuration through the real handler path.
+  for (const bool enabled : {false, true}) {
+    config.set_use_live_conversion(enabled);
+    commands::Command update;
+    update.mutable_input()->set_type(commands::Input::SET_CONFIG);
+    *update.mutable_input()->mutable_config() = config;
+    ASSERT_TRUE(handler.EvalCommand(&update));
+    EXPECT_EQ(update.output().config().use_live_conversion(), enabled);
+    EXPECT_EQ(config::ConfigHandler::GetCopiedConfig().use_live_conversion(),
+              enabled);
+    EXPECT_FALSE((*suppressed)->context().GetConfig().use_live_conversion());
+    EXPECT_EQ((*normal)->context().GetConfig().use_live_conversion(), enabled);
   }
 }
 
@@ -726,6 +955,8 @@ TEST_F(SessionHandlerTest, SyncDataTest) {
 
 // Tests the interaction with DataLoader for successful Engine reload event.
 TEST_F(SessionHandlerTest, EngineReloadSuccessfulScenarioTest) {
+  handler_->SetAllowedEngineReloadPaths(
+      {SessionHandler::kAllowAllEngineReloadPaths});
   ASSERT_EQ(SendMockEngineReloadRequest(*handler_, mock_request_),
             EngineReloadResponse::ACCEPTED);
 
@@ -755,6 +986,8 @@ TEST_F(SessionHandlerTest, EngineReloadSuccessfulScenarioTest) {
 
 // Tests situations to handle multiple new requests.
 TEST_F(SessionHandlerTest, EngineUpdateSuccessfulScenarioTest) {
+  handler_->SetAllowedEngineReloadPaths(
+      {SessionHandler::kAllowAllEngineReloadPaths});
   // engine_id = 1
   ASSERT_EQ(SendMockEngineReloadRequest(*handler_, mock_request_),
             EngineReloadResponse::ACCEPTED);
@@ -776,6 +1009,8 @@ TEST_F(SessionHandlerTest, EngineUpdateSuccessfulScenarioTest) {
 // Tests the interaction with DataLoader in the situation where requested data
 // is broken.
 TEST_F(SessionHandlerTest, EngineReloadInvalidDataTest) {
+  handler_->SetAllowedEngineReloadPaths(
+      {SessionHandler::kAllowAllEngineReloadPaths});
   const absl::string_view initial_version = handler_->GetDataVersion();
 
   ASSERT_EQ(SendMockEngineReloadRequest(*handler_, invalid_path_request_),
@@ -806,6 +1041,8 @@ TEST_F(SessionHandlerTest, EngineReloadInvalidDataTest) {
 
 // Tests the rollback scenario
 TEST_F(SessionHandlerTest, EngineRollbackDataTest) {
+  handler_->SetAllowedEngineReloadPaths(
+      {SessionHandler::kAllowAllEngineReloadPaths});
   // Sends multiple requests three times.
   ASSERT_EQ(SendMockEngineReloadRequest(*handler_, mock_request_),
             EngineReloadResponse::ACCEPTED);
@@ -829,6 +1066,8 @@ TEST_F(SessionHandlerTest, EngineRollbackDataTest) {
 // Tests the interaction with DataLoader in the situation where
 // sessions exist in create session event.
 TEST_F(SessionHandlerTest, EngineReloadSessionExistsTest) {
+  handler_->SetAllowedEngineReloadPaths(
+      {SessionHandler::kAllowAllEngineReloadPaths});
   const absl::string_view initial_version = handler_->engine().GetDataVersion();
 
   const EngineInterface* old_engine_ptr = &(handler_->engine());
@@ -884,6 +1123,8 @@ TEST_F(SessionHandlerTest, ReloadFromMinimalEngine) {
       .WillRepeatedly(Return(data_version));
 
   SessionHandler handler(std::move(engine));
+  handler.SetAllowedEngineReloadPaths(
+      {SessionHandler::kAllowAllEngineReloadPaths});
   EXPECT_NE(handler.GetDataVersion(), mock_version_);
 
   ASSERT_EQ(SendMockEngineReloadRequest(handler, mock_request_),
@@ -893,6 +1134,205 @@ TEST_F(SessionHandlerTest, ReloadFromMinimalEngine) {
   uint64_t id = 0;
   ASSERT_TRUE(CreateSession(handler, &id));
   EXPECT_EQ(handler.GetDataVersion(), mock_version_);
+}
+
+namespace {
+class ReloadMockEngine : public MockEngine {
+ public:
+  MOCK_METHOD(bool, SendEngineReloadRequest,
+              (const EngineReloadRequest& request), (override));
+  MOCK_METHOD(bool, SendSupplementalModelReloadRequest,
+              (const EngineReloadRequest& request), (override));
+};
+}  // namespace
+
+TEST_F(SessionHandlerTest, EngineReloadDefaultPlatformBehavior) {
+  auto engine = std::make_unique<::testing::StrictMock<ReloadMockEngine>>();
+  constexpr bool kAllowsReloadByDefault = port::IsAndroid() || port::IsIos();
+  if constexpr (kAllowsReloadByDefault) {
+    EXPECT_CALL(*engine, SendEngineReloadRequest(::testing::Property(
+                             &EngineReloadRequest::file_path,
+                             mock_request_.file_path())))
+        .WillOnce(Return(true));
+    EXPECT_CALL(*engine, SendSupplementalModelReloadRequest(::testing::Property(
+                             &EngineReloadRequest::file_path,
+                             mock_request_.file_path())))
+        .WillOnce(Return(true));
+  } else {
+    EXPECT_CALL(*engine, SendEngineReloadRequest).Times(0);
+    EXPECT_CALL(*engine, SendSupplementalModelReloadRequest).Times(0);
+  }
+
+  SessionHandler handler(std::move(engine));
+  EXPECT_EQ(EngineReloadAccessorTestPeer(handler).IsEngineReloadPathAllowed(
+                mock_request_.file_path()),
+            kAllowsReloadByDefault);
+
+  commands::Command reload_command;
+  reload_command.mutable_input()->set_id(42);
+  reload_command.mutable_input()->set_type(
+      commands::Input::SEND_ENGINE_RELOAD_REQUEST);
+  *reload_command.mutable_input()->mutable_engine_reload_request() =
+      mock_request_;
+  EXPECT_TRUE(handler.EvalCommand(&reload_command));
+  EXPECT_EQ(reload_command.output().id(), 42);
+  if constexpr (kAllowsReloadByDefault) {
+    EXPECT_EQ(reload_command.output().engine_reload_response().status(),
+              EngineReloadResponse::ACCEPTED);
+  } else {
+    EXPECT_FALSE(reload_command.output().has_error_code());
+    EXPECT_FALSE(reload_command.output().has_engine_reload_response());
+  }
+
+  commands::Command supplemental_command;
+  supplemental_command.mutable_input()->set_id(99);
+  supplemental_command.mutable_input()->set_type(
+      commands::Input::RELOAD_SUPPLEMENTAL_MODEL);
+  *supplemental_command.mutable_input()->mutable_engine_reload_request() =
+      mock_request_;
+  EXPECT_TRUE(handler.EvalCommand(&supplemental_command));
+  EXPECT_EQ(supplemental_command.output().id(), 99);
+  if constexpr (kAllowsReloadByDefault) {
+    EXPECT_EQ(supplemental_command.output().engine_reload_response().status(),
+              EngineReloadResponse::ACCEPTED);
+  } else {
+    EXPECT_FALSE(supplemental_command.output().has_error_code());
+    EXPECT_FALSE(supplemental_command.output().has_engine_reload_response());
+  }
+}
+
+TEST_F(SessionHandlerTest, EngineReloadPathValidationAndErrorHandling) {
+  auto engine = std::make_unique<::testing::StrictMock<ReloadMockEngine>>();
+  ReloadMockEngine* engine_ptr = engine.get();
+  SessionHandler handler(std::move(engine));
+
+  // Missing engine_reload_request fails before path checking.
+  commands::Command missing_reload;
+  missing_reload.mutable_input()->set_id(10);
+  missing_reload.mutable_input()->set_type(
+      commands::Input::SEND_ENGINE_RELOAD_REQUEST);
+  EXPECT_TRUE(handler.EvalCommand(&missing_reload));
+  EXPECT_EQ(missing_reload.output().id(), 0);
+  EXPECT_EQ(missing_reload.output().error_code(),
+            commands::Output::SESSION_FAILURE);
+
+  commands::Command missing_supplemental;
+  missing_supplemental.mutable_input()->set_id(11);
+  missing_supplemental.mutable_input()->set_type(
+      commands::Input::RELOAD_SUPPLEMENTAL_MODEL);
+  EXPECT_TRUE(handler.EvalCommand(&missing_supplemental));
+  EXPECT_EQ(missing_supplemental.output().id(), 0);
+  EXPECT_EQ(missing_supplemental.output().error_code(),
+            commands::Output::SESSION_FAILURE);
+
+  // Empty allow-list makes reload requests no-ops without invoking
+  // EngineInterface.
+  handler.SetAllowedEngineReloadPaths({});
+  EXPECT_FALSE(EngineReloadAccessorTestPeer(handler).IsEngineReloadPathAllowed(
+      mock_request_.file_path()));
+
+  commands::Command rejected_reload;
+  rejected_reload.mutable_input()->set_id(12);
+  rejected_reload.mutable_input()->set_type(
+      commands::Input::SEND_ENGINE_RELOAD_REQUEST);
+  *rejected_reload.mutable_input()->mutable_engine_reload_request() =
+      mock_request_;
+  EXPECT_TRUE(handler.EvalCommand(&rejected_reload));
+  EXPECT_EQ(rejected_reload.output().id(), 12);
+  EXPECT_FALSE(rejected_reload.output().has_error_code());
+  EXPECT_FALSE(rejected_reload.output().has_engine_reload_response());
+
+  commands::Command rejected_supplemental;
+  rejected_supplemental.mutable_input()->set_id(13);
+  rejected_supplemental.mutable_input()->set_type(
+      commands::Input::RELOAD_SUPPLEMENTAL_MODEL);
+  *rejected_supplemental.mutable_input()->mutable_engine_reload_request() =
+      mock_request_;
+  EXPECT_TRUE(handler.EvalCommand(&rejected_supplemental));
+  EXPECT_EQ(rejected_supplemental.output().id(), 13);
+  EXPECT_FALSE(rejected_supplemental.output().has_error_code());
+  EXPECT_FALSE(rejected_supplemental.output().has_engine_reload_response());
+
+  // Specific allowed paths accept only matching paths and reject others.
+  handler.SetAllowedEngineReloadPaths({mock_request_.file_path()});
+  EXPECT_TRUE(EngineReloadAccessorTestPeer(handler).IsEngineReloadPathAllowed(
+      mock_request_.file_path()));
+  EXPECT_FALSE(EngineReloadAccessorTestPeer(handler).IsEngineReloadPathAllowed(
+      "disallowed_path"));
+
+  commands::Command unallowed_path_command;
+  unallowed_path_command.mutable_input()->set_id(14);
+  unallowed_path_command.mutable_input()->set_type(
+      commands::Input::SEND_ENGINE_RELOAD_REQUEST);
+  unallowed_path_command.mutable_input()
+      ->mutable_engine_reload_request()
+      ->set_file_path("disallowed_path");
+  EXPECT_TRUE(handler.EvalCommand(&unallowed_path_command));
+  EXPECT_EQ(unallowed_path_command.output().id(), 14);
+  EXPECT_FALSE(unallowed_path_command.output().has_error_code());
+  EXPECT_FALSE(unallowed_path_command.output().has_engine_reload_response());
+
+  EXPECT_CALL(*engine_ptr,
+              SendEngineReloadRequest(::testing::Property(
+                  &EngineReloadRequest::file_path, mock_request_.file_path())))
+      .WillOnce(Return(true))
+      .WillOnce(Return(false));
+  EXPECT_CALL(*engine_ptr,
+              SendSupplementalModelReloadRequest(::testing::Property(
+                  &EngineReloadRequest::file_path, mock_request_.file_path())))
+      .WillOnce(Return(true))
+      .WillOnce(Return(false));
+
+  commands::Command accepted_reload;
+  accepted_reload.mutable_input()->set_id(20);
+  accepted_reload.mutable_input()->set_type(
+      commands::Input::SEND_ENGINE_RELOAD_REQUEST);
+  *accepted_reload.mutable_input()->mutable_engine_reload_request() =
+      mock_request_;
+  EXPECT_TRUE(handler.EvalCommand(&accepted_reload));
+  EXPECT_EQ(accepted_reload.output().id(), 20);
+  EXPECT_EQ(accepted_reload.output().engine_reload_response().status(),
+            EngineReloadResponse::ACCEPTED);
+
+  commands::Command failed_reload = accepted_reload;
+  failed_reload.mutable_output()->Clear();
+  EXPECT_TRUE(handler.EvalCommand(&failed_reload));
+  EXPECT_EQ(failed_reload.output().id(), 0);
+  EXPECT_EQ(failed_reload.output().error_code(),
+            commands::Output::SESSION_FAILURE);
+
+  commands::Command accepted_supplemental;
+  accepted_supplemental.mutable_input()->set_id(21);
+  accepted_supplemental.mutable_input()->set_type(
+      commands::Input::RELOAD_SUPPLEMENTAL_MODEL);
+  *accepted_supplemental.mutable_input()->mutable_engine_reload_request() =
+      mock_request_;
+  EXPECT_TRUE(handler.EvalCommand(&accepted_supplemental));
+  EXPECT_EQ(accepted_supplemental.output().id(), 21);
+  EXPECT_EQ(accepted_supplemental.output().engine_reload_response().status(),
+            EngineReloadResponse::ACCEPTED);
+
+  commands::Command failed_supplemental = accepted_supplemental;
+  failed_supplemental.mutable_output()->Clear();
+  EXPECT_TRUE(handler.EvalCommand(&failed_supplemental));
+  EXPECT_EQ(failed_supplemental.output().id(), 0);
+  EXPECT_EQ(failed_supplemental.output().error_code(),
+            commands::Output::SESSION_FAILURE);
+
+  // Replacing allowed paths clears previously allowed entries.
+  handler.SetAllowedEngineReloadPaths({"other_allowed_path"});
+  EXPECT_FALSE(EngineReloadAccessorTestPeer(handler).IsEngineReloadPathAllowed(
+      mock_request_.file_path()));
+  EXPECT_TRUE(EngineReloadAccessorTestPeer(handler).IsEngineReloadPathAllowed(
+      "other_allowed_path"));
+
+  // Wildcard kAllowAllEngineReloadPaths allows any path.
+  handler.SetAllowedEngineReloadPaths(
+      {SessionHandler::kAllowAllEngineReloadPaths});
+  EXPECT_TRUE(EngineReloadAccessorTestPeer(handler).IsEngineReloadPathAllowed(
+      mock_request_.file_path()));
+  EXPECT_TRUE(EngineReloadAccessorTestPeer(handler).IsEngineReloadPathAllowed(
+      "arbitrary_path"));
 }
 
 TEST_F(SessionHandlerTest, AddUserHistoryRespectsPrivacySettings) {
@@ -955,5 +1395,441 @@ TEST_F(SessionHandlerTest, AddUserHistoryRespectsPrivacySettings) {
   update_config(config);
   EXPECT_EQ(add_history(), commands::Output::SESSION_SUCCESS);
 }
+
+TEST_F(SessionHandlerTest, DictionaryCostLookupReadOnlyIPC) {
+  SessionHandler handler(CreateMockDataEngine());
+  commands::Command query;
+  query.mutable_input()->set_type(
+      commands::Input::LOOKUP_DICTIONARY_COST_ENTRIES);
+  query.mutable_input()->mutable_dictionary_cost_lookup_request()->set_reading(
+      "きょうと");
+  query.mutable_input()
+      ->mutable_dictionary_cost_lookup_request()
+      ->set_max_entries_per_source(1);
+  EXPECT_TRUE(handler.EvalCommand(&query));
+  EXPECT_EQ(query.output().error_code(), commands::Output::SESSION_SUCCESS);
+  ASSERT_TRUE(query.output().has_dictionary_cost_lookup_result());
+  const auto& entries = query.output().dictionary_cost_lookup_result().entries();
+  ASSERT_FALSE(entries.empty());
+  EXPECT_LE(entries.size(), 2);  // independently bounded by source
+  EXPECT_EQ(entries.Get(0).source(), commands::DictionaryCostEntry::SYSTEM);
+  EXPECT_EQ(entries.Get(0).reading(), "きょうと");
+
+  // Invalid input fails without asking the engine to perform a lookup.
+  query.mutable_output()->Clear();
+  query.mutable_input()->mutable_dictionary_cost_lookup_request()->set_reading(
+      "");
+  EXPECT_TRUE(handler.EvalCommand(&query));
+  EXPECT_EQ(query.output().error_code(), commands::Output::SESSION_FAILURE);
+
+  query.mutable_output()->Clear();
+  query.mutable_input()->mutable_dictionary_cost_lookup_request()->set_reading(
+      "きょうと");
+  query.mutable_input()
+      ->mutable_dictionary_cost_lookup_request()
+      ->set_max_entries_per_source(0);
+  EXPECT_TRUE(handler.EvalCommand(&query));
+  EXPECT_EQ(query.output().error_code(), commands::Output::SESSION_FAILURE);
+
+  // Reject malformed UTF-8 before reaching the dictionary.
+  query.mutable_output()->Clear();
+  query.mutable_input()->mutable_dictionary_cost_lookup_request()->set_reading(
+      std::string("\xC0\xAF", 2));
+  query.mutable_input()
+      ->mutable_dictionary_cost_lookup_request()
+      ->set_max_entries_per_source(1);
+  EXPECT_TRUE(handler.EvalCommand(&query));
+  EXPECT_EQ(query.output().error_code(), commands::Output::SESSION_FAILURE);
+  EXPECT_FALSE(query.output().has_dictionary_cost_lookup_result());
+
+  query.mutable_output()->Clear();
+  query.mutable_input()->mutable_dictionary_cost_lookup_request()->set_reading(
+      std::string(301, 'a'));
+  EXPECT_TRUE(handler.EvalCommand(&query));
+  EXPECT_EQ(query.output().error_code(), commands::Output::SESSION_FAILURE);
+
+  query.mutable_output()->Clear();
+  query.mutable_input()->mutable_dictionary_cost_lookup_request()->set_reading(
+      "きょうと");
+  query.mutable_input()
+      ->mutable_dictionary_cost_lookup_request()
+      ->set_max_entries_per_source(0xFFFFFFFFu);
+  EXPECT_TRUE(handler.EvalCommand(&query));
+  EXPECT_EQ(query.output().error_code(), commands::Output::SESSION_SUCCESS);
+  ASSERT_TRUE(query.output().has_dictionary_cost_lookup_result());
+  EXPECT_LE(query.output().dictionary_cost_lookup_result().entries_size(), 512);
+  EXPECT_LE(query.output().dictionary_cost_lookup_result().ByteSizeLong(),
+            256u * 1024u);
+
+  // A mock EngineInterface must decline without a vtable extension.
+  SessionHandler mock_handler(std::make_unique<MockEngine>());
+  commands::Command mock_query;
+  mock_query.mutable_input()->set_type(
+      commands::Input::LOOKUP_DICTIONARY_COST_ENTRIES);
+  mock_query.mutable_input()
+      ->mutable_dictionary_cost_lookup_request()
+      ->set_reading("きょうと");
+  EXPECT_TRUE(mock_handler.EvalCommand(&mock_query));
+  EXPECT_EQ(mock_query.output().error_code(),
+            commands::Output::SESSION_FAILURE);
+}
+
+TEST_F(SessionHandlerTest, DictionaryCostDedicatedRequestParity) {
+  SessionHandler handler(CreateMockDataEngine());
+  uint64_t session_id = 0;
+  ASSERT_TRUE(CreateSession(handler, &session_id));
+  ASSERT_NE(session_id, 0);
+
+  commands::Input input;
+  input.set_type(commands::Input::LOOKUP_DICTIONARY_COST_ENTRIES);
+  auto* request = input.mutable_dictionary_cost_lookup_request();
+  request->set_reading("きょうと");
+  request->set_max_entries_per_source(1);
+  commands::Command ordinary;
+  *ordinary.mutable_input() = input;
+  ASSERT_TRUE(handler.EvalCommand(&ordinary));
+  ASSERT_EQ(ordinary.output().error_code(), commands::Output::SESSION_SUCCESS);
+  ASSERT_TRUE(ordinary.output().has_dictionary_cost_lookup_result());
+  ASSERT_GT(ordinary.output().dictionary_cost_lookup_result().entries_size(), 0);
+
+  std::string response;
+  ASSERT_TRUE(handler.ProcessDictionaryCostRequest(input.SerializeAsString(),
+                                                   &response));
+  commands::Output output;
+  ASSERT_TRUE(output.ParseFromString(response));
+  EXPECT_EQ(output.error_code(), commands::Output::SESSION_SUCCESS);
+  ASSERT_TRUE(output.has_dictionary_cost_lookup_result());
+  EXPECT_EQ(output.dictionary_cost_lookup_result().SerializeAsString(),
+            ordinary.output()
+                .dictionary_cost_lookup_result()
+                .SerializeAsString());
+  EXPECT_FALSE(output.has_id());
+  EXPECT_FALSE(output.has_config());
+  EXPECT_TRUE(handler.IsAvailable());
+  EXPECT_TRUE(IsGoodSession(handler, session_id));
+}
+
+TEST_F(SessionHandlerTest, DictionaryCostDedicatedRequestRejectsOtherCommands) {
+  SessionHandler handler(CreateMockDataEngine());
+  uint64_t session_id = 0;
+  ASSERT_TRUE(CreateSession(handler, &session_id));
+  ASSERT_NE(session_id, 0);
+  const std::string before =
+      config::ConfigHandler::GetSharedConfig()->SerializeAsString();
+  for (const auto type : {commands::Input::SHUTDOWN,
+                          commands::Input::RELOAD,
+                          commands::Input::SET_CONFIG,
+                          commands::Input::CREATE_SESSION,
+                          commands::Input::DELETE_SESSION,
+                          commands::Input::CLEAR_USER_HISTORY,
+                          commands::Input::IMPORT_USER_DICTIONARY,
+                          commands::Input::SEND_KEY}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    commands::Input input;
+    input.set_type(type);
+    input.set_id(session_id);
+    auto* request = input.mutable_dictionary_cost_lookup_request();
+    request->set_reading("きょうと");
+    request->set_max_entries_per_source(1);
+    std::string response;
+    ASSERT_TRUE(handler.ProcessDictionaryCostRequest(input.SerializeAsString(),
+                                                     &response));
+    commands::Output output;
+    ASSERT_TRUE(output.ParseFromString(response));
+    EXPECT_EQ(output.error_code(), commands::Output::SESSION_FAILURE);
+    EXPECT_FALSE(output.has_dictionary_cost_lookup_result());
+    EXPECT_FALSE(output.has_config());
+    EXPECT_TRUE(handler.IsAvailable());
+  }
+  EXPECT_EQ(before,
+            config::ConfigHandler::GetSharedConfig()->SerializeAsString());
+  EXPECT_TRUE(IsGoodSession(handler, session_id));
+}
+
+TEST_F(SessionHandlerTest, DictionaryCostDedicatedRequestRejectsInvalidFields) {
+  SessionHandler handler(CreateMockDataEngine());
+  commands::Input valid;
+  valid.set_type(commands::Input::LOOKUP_DICTIONARY_COST_ENTRIES);
+  auto* request = valid.mutable_dictionary_cost_lookup_request();
+  request->set_reading("きょうと");
+  request->set_max_entries_per_source(1);
+
+  // Reuse the response buffer to ensure failure clears prior results.
+  std::string response;
+  ASSERT_TRUE(handler.ProcessDictionaryCostRequest(valid.SerializeAsString(),
+                                                   &response));
+  const auto expect_rejected = [&](absl::string_view bytes) {
+    ASSERT_TRUE(handler.ProcessDictionaryCostRequest(bytes, &response));
+    commands::Output output;
+    ASSERT_TRUE(output.ParseFromString(response));
+    EXPECT_EQ(output.error_code(), commands::Output::SESSION_FAILURE);
+    EXPECT_FALSE(output.has_dictionary_cost_lookup_result());
+    EXPECT_FALSE(output.has_config());
+  };
+  expect_rejected("");
+  expect_rejected(std::string("\x08", 1));  // Truncated varint.
+  expect_rejected(std::string(4097, 'a'));
+  commands::Input input = valid;
+  input.clear_dictionary_cost_lookup_request();
+  expect_rejected(input.SerializeAsString());
+  input = valid;
+  input.set_id(0);  // Even an explicitly supplied default is not allowlisted.
+  expect_rejected(input.SerializeAsString());
+  input = valid;
+  input.mutable_config();
+  expect_rejected(input.SerializeAsString());
+  input = valid;
+  input.mutable_dictionary_cost_lookup_request()
+      ->clear_max_entries_per_source();
+  expect_rejected(input.SerializeAsString());
+  input = valid;
+  input.mutable_dictionary_cost_lookup_request()->set_max_entries_per_source(0);
+  expect_rejected(input.SerializeAsString());
+  input = valid;
+  input.mutable_dictionary_cost_lookup_request()
+      ->set_max_entries_per_source(257);
+  expect_rejected(input.SerializeAsString());
+  input = valid;
+  input.mutable_dictionary_cost_lookup_request()->clear_reading();
+  expect_rejected(input.SerializeAsString());
+  input.mutable_dictionary_cost_lookup_request()->set_reading("");
+  expect_rejected(input.SerializeAsString());
+  input.mutable_dictionary_cost_lookup_request()->set_reading(
+      std::string(301, 'a'));
+  expect_rejected(input.SerializeAsString());
+  input.mutable_dictionary_cost_lookup_request()->set_reading(
+      std::string("a\0b", 3));
+  expect_rejected(input.SerializeAsString());
+  // Field 50000, varint 1, is unknown in both messages.
+  const std::string unknown("\x80\xb5\x18\x01", 4);
+  expect_rejected(valid.SerializeAsString() + unknown);
+  // Corrupt a known two-byte reading on the wire, without serializing bad UTF-8.
+  input = valid;
+  input.mutable_dictionary_cost_lookup_request()->set_reading("ab");
+  std::string bad_utf8 = input.SerializeAsString();
+  const size_t offset = bad_utf8.find("ab");
+  ASSERT_NE(offset, std::string::npos);
+  bad_utf8.replace(offset, 2, "\xc0\xaf", 2);
+  expect_rejected(bad_utf8);
+  input = valid;
+  const std::string nested = request->SerializeAsString() + unknown;
+  ASSERT_TRUE(input.mutable_dictionary_cost_lookup_request()->ParseFromString(
+      nested));
+  expect_rejected(input.SerializeAsString());
+
+  ASSERT_TRUE(handler.ProcessDictionaryCostRequest(valid.SerializeAsString(),
+                                                   &response));
+  commands::Output output;
+  ASSERT_TRUE(output.ParseFromString(response));
+  EXPECT_EQ(output.error_code(), commands::Output::SESSION_SUCCESS);
+  EXPECT_TRUE(output.has_dictionary_cost_lookup_result());
+  input = valid;
+  input.mutable_dictionary_cost_lookup_request()->set_reading(
+      std::string(300, 'a'));
+  input.mutable_dictionary_cost_lookup_request()
+      ->set_max_entries_per_source(256);
+  ASSERT_TRUE(handler.ProcessDictionaryCostRequest(input.SerializeAsString(),
+                                                   &response));
+  ASSERT_TRUE(output.ParseFromString(response));
+  EXPECT_EQ(output.error_code(), commands::Output::SESSION_SUCCESS);
+  EXPECT_TRUE(output.has_dictionary_cost_lookup_result());
+}
+
+TEST_F(SessionHandlerTest, DictionaryCostDedicatedRequestUnavailableEngine) {
+  commands::Input input;
+  input.set_type(commands::Input::LOOKUP_DICTIONARY_COST_ENTRIES);
+  auto* request = input.mutable_dictionary_cost_lookup_request();
+  request->set_reading("きょうと");
+  request->set_max_entries_per_source(1);
+  const std::string bytes = input.SerializeAsString();
+  SessionHandler unavailable(std::unique_ptr<EngineInterface>{});
+  SessionHandler mock_handler(std::make_unique<MockEngine>());
+  EXPECT_FALSE(unavailable.IsAvailable());
+  for (const auto* handler : {&unavailable, &mock_handler}) {
+    std::string response;
+    ASSERT_TRUE(handler->ProcessDictionaryCostRequest(bytes, &response));
+    commands::Output output;
+    ASSERT_TRUE(output.ParseFromString(response));
+    EXPECT_EQ(output.error_code(), commands::Output::SESSION_FAILURE);
+    EXPECT_FALSE(output.has_dictionary_cost_lookup_result());
+  }
+  EXPECT_FALSE(mock_handler.ProcessDictionaryCostRequest(bytes, nullptr));
+}
+
+
+#if defined(__APPLE__) && TARGET_OS_OSX
+namespace {
+// Keep this endpoint completely separate from the installed Converter. The
+// existing gunit_main provides a temporary profile for the dictionary engine.
+struct PrivateCostEndpoint {
+  std::string directory;
+  std::string path;
+
+  bool Create() {
+    char pattern[] = "/private/tmp/mozkey-cost-oss.XXXXXX";
+    const char* created = mkdtemp(pattern);
+    if (created == nullptr) return false;
+    directory = created;
+    path = directory + "/session.sock";
+    return true;
+  }
+
+  ~PrivateCostEndpoint() {
+    if (directory.empty()) return;
+    unlink(path.c_str());
+    unlink((path + ".lock").c_str());
+    rmdir(directory.c_str());
+  }
+};
+}  // namespace
+
+TEST_F(SessionHandlerTest, DictionaryCostDedicatedSocketOssIntegration) {
+  using namespace std::chrono_literals;
+  namespace cost = ipc::dictionary_cost;
+
+  // Load the actual OSS dataset built by Bazel (not MockDataEngineFactory).
+  auto data = DataManager::CreateFromFile(oss_request_.file_path(),
+                                          oss_request_.magic_number());
+  ASSERT_TRUE(data.ok()) << data.status();
+  auto engine = Engine::CreateEngine(std::move(data.value()));
+  ASSERT_TRUE(engine.ok()) << engine.status();
+  SessionHandler handler(std::move(engine.value()));
+  ASSERT_EQ(handler.GetDataVersion(), oss_version_);
+
+  PrivateCostEndpoint endpoint;
+  ASSERT_TRUE(endpoint.Create());
+  char image[PROC_PIDPATHINFO_MAXSIZE] = {};
+  ASSERT_GT(proc_pidpath(getpid(), image, sizeof(image)), 0);
+  const cost::Peer peer{image, getpid()};
+  // Destruction order: stop/join the worker before the endpoint and handler.
+  MacDictionaryCostService service;
+  ASSERT_TRUE(service.Start(
+      endpoint.path, peer,
+      [&handler](std::string_view request, std::string* response) {
+        return handler.ProcessDictionaryCostRequest(request, response);
+      }));
+
+  uint64_t id = 0;
+  ASSERT_TRUE(service.RunOrdinary([&] { return CreateSession(handler, &id); }));
+  ASSERT_NE(id, 0);
+  const std::string config_before =
+      config::ConfigHandler::GetSharedConfig()->SerializeAsString();
+
+  // Check actual protobuf results, not a synthetic echo or mere success code.
+  // In particular, every cost, reading, value, source, lid/rid, attributes,
+  // ordering and truncation flag must be identical to the ordinary dispatcher.
+  auto query = [&](const std::string& reading, uint32_t limit,
+                   commands::DictionaryCostLookupResult* result) {
+    SCOPED_TRACE(reading);
+    SCOPED_TRACE(limit);
+    commands::Input input;
+    input.set_type(commands::Input::LOOKUP_DICTIONARY_COST_ENTRIES);
+    auto* request = input.mutable_dictionary_cost_lookup_request();
+    request->set_reading(reading);
+    request->set_max_entries_per_source(limit);
+    commands::Command ordinary;
+    *ordinary.mutable_input() = input;
+    ASSERT_TRUE(service.RunOrdinary([&] { return handler.EvalCommand(&ordinary); }));
+    ASSERT_EQ(ordinary.output().error_code(), commands::Output::SESSION_SUCCESS);
+    ASSERT_TRUE(ordinary.output().has_dictionary_cost_lookup_result());
+    std::string bytes;
+    ASSERT_EQ(cost::Exchange(endpoint.path, peer, input.SerializeAsString(),
+                             3s, &bytes), cost::Status::kOk);
+    commands::Output output;
+    ASSERT_TRUE(output.ParseFromString(bytes));
+    ASSERT_EQ(output.error_code(), commands::Output::SESSION_SUCCESS);
+    ASSERT_TRUE(output.has_dictionary_cost_lookup_result());
+    EXPECT_FALSE(output.has_id());
+    EXPECT_FALSE(output.has_config());
+    *result = output.dictionary_cost_lookup_result();
+    EXPECT_EQ(result->SerializeAsString(),
+              ordinary.output().dictionary_cost_lookup_result().SerializeAsString());
+    EXPECT_LE(result->ByteSizeLong(), 256u * 1024u);
+    int system_count = 0;
+    int user_count = 0;
+    for (const auto& entry : result->entries()) {
+      EXPECT_TRUE(entry.has_source());
+      EXPECT_EQ(entry.reading(), reading);
+      EXPECT_FALSE(entry.value().empty());
+      EXPECT_TRUE(entry.has_cost());
+      EXPECT_TRUE(entry.has_lid());
+      EXPECT_TRUE(entry.has_rid());
+      EXPECT_TRUE(entry.has_attributes());
+      if (entry.source() == commands::DictionaryCostEntry::SYSTEM) {
+        ++system_count;
+      } else {
+        EXPECT_EQ(entry.source(), commands::DictionaryCostEntry::USER);
+        ++user_count;
+      }
+    }
+    EXPECT_LE(system_count, static_cast<int>(limit));
+    EXPECT_LE(user_count, static_cast<int>(limit));
+  };
+
+  commands::DictionaryCostLookupResult kyoto;
+  ASSERT_NO_FATAL_FAILURE(query("きょうと", 256, &kyoto));
+  ASSERT_FALSE(kyoto.entries().empty());
+  EXPECT_TRUE(std::any_of(kyoto.entries().begin(), kyoto.entries().end(),
+                          [](const auto& entry) {
+                            return entry.source() == commands::DictionaryCostEntry::SYSTEM &&
+                                   entry.value() == "京都";
+                          }));
+  commands::DictionaryCostLookupResult homophones;
+  ASSERT_NO_FATAL_FAILURE(query("こうしょう", 256, &homophones));
+  ASSERT_GT(std::count_if(homophones.entries().begin(), homophones.entries().end(),
+                         [](const auto& entry) {
+                           return entry.source() == commands::DictionaryCostEntry::SYSTEM;
+                         }), 1);
+  commands::DictionaryCostLookupResult bounded;
+  ASSERT_NO_FATAL_FAILURE(query("こうしょう", 1, &bounded));
+  EXPECT_TRUE(bounded.system_truncated());
+  commands::DictionaryCostLookupResult missing;
+  ASSERT_NO_FATAL_FAILURE(query(std::string(200, 'z'), 256, &missing));
+  EXPECT_TRUE(missing.entries().empty());
+  EXPECT_FALSE(missing.system_truncated());
+  EXPECT_FALSE(missing.user_truncated());
+
+  // The transport must not turn a forbidden command into ordinary IPC.
+  commands::Input forbidden;
+  forbidden.set_type(commands::Input::SHUTDOWN);
+  std::string bytes;
+  ASSERT_EQ(cost::Exchange(endpoint.path, peer, forbidden.SerializeAsString(),
+                           3s, &bytes), cost::Status::kOk);
+  commands::Output rejected;
+  ASSERT_TRUE(rejected.ParseFromString(bytes));
+  EXPECT_EQ(rejected.error_code(), commands::Output::SESSION_FAILURE);
+  EXPECT_FALSE(rejected.has_dictionary_cost_lookup_result());
+  EXPECT_FALSE(rejected.has_config());
+  EXPECT_EQ(config_before,
+            config::ConfigHandler::GetSharedConfig()->SerializeAsString());
+  ASSERT_TRUE(service.RunOrdinary([&] { return IsGoodSession(handler, id); }));
+
+  // Exercise real dictionary reload through the ordinary dispatch gate.
+  commands::Command reload;
+  reload.mutable_input()->set_type(commands::Input::RELOAD_AND_WAIT);
+  ASSERT_TRUE(service.RunOrdinary([&] { return handler.EvalCommand(&reload); }));
+  ASSERT_EQ(reload.output().error_code(), commands::Output::SESSION_SUCCESS);
+  commands::DictionaryCostLookupResult after_reload;
+  ASSERT_NO_FATAL_FAILURE(query("きょうと", 256, &after_reload));
+  EXPECT_EQ(kyoto.SerializeAsString(), after_reload.SerializeAsString());
+  ASSERT_TRUE(service.RunOrdinary([&] { return IsGoodSession(handler, id); }));
+
+  // An actual ordinary shutdown must stop admission to the auxiliary service.
+  commands::Command shutdown;
+  shutdown.mutable_input()->set_type(commands::Input::SHUTDOWN);
+  shutdown.mutable_input()->set_id(id);
+  EXPECT_FALSE(service.RunOrdinary([&] { return handler.EvalCommand(&shutdown); }));
+  EXPECT_FALSE(handler.IsAvailable());
+  commands::Input lookup;
+  lookup.set_type(commands::Input::LOOKUP_DICTIONARY_COST_ENTRIES);
+  lookup.mutable_dictionary_cost_lookup_request()->set_reading("きょうと");
+  EXPECT_NE(cost::Exchange(endpoint.path, peer, lookup.SerializeAsString(),
+                           3s, &bytes), cost::Status::kOk);
+  service.Stop();
+  EXPECT_EQ(cost::Exchange(endpoint.path, peer, lookup.SerializeAsString(),
+                           1s, &bytes), cost::Status::kUnavailable);
+  EXPECT_NE(access(endpoint.path.c_str(), F_OK), 0);
+}
+#endif  // __APPLE__ && TARGET_OS_OSX
 
 }  // namespace mozc

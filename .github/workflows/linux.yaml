@@ -485,3 +485,22 @@ jobs:
             --test_output=errors \
             --define=mozkey_dictionary_profile=release-approved-only \
             -- ... -//data/dictionary_koyasi:mozcdic_ut_daily_local
+      - name: Collect Bazel test diagnostics
+        if: ${{ failure() }}
+        shell: bash
+        working-directory: ./src
+        run: |
+          mkdir -p "$RUNNER_TEMP/mozkey-bazel-testlogs"
+          if [ -d bazel-testlogs ]; then
+            cp -aL bazel-testlogs/. "$RUNNER_TEMP/mozkey-bazel-testlogs/"
+          fi
+
+      - name: Upload Bazel test diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        with:
+          name: linux-bazel-testlogs
+          path: ${{ runner.temp }}/mozkey-bazel-testlogs
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 7

@@ -54,6 +54,9 @@ RendererCallbackKind GetRendererCallbackKind(
       return RendererCallbackKind::kHighlight;
     case SessionCommand::SUBMIT_CANDIDATE:
       return RendererCallbackKind::kSubmit;
+    case SessionCommand::PIN_CANDIDATE:
+    case SessionCommand::UNPIN_CANDIDATE:
+      return RendererCallbackKind::kPin;
     default:
       return RendererCallbackKind::kUnsupported;
   }
@@ -61,11 +64,12 @@ RendererCallbackKind GetRendererCallbackKind(
 
 RendererCallbackKind GetRendererCallbackKindForMessage(
     uint32_t message, uint32_t select_message, uint32_t highlight_message,
-    uint32_t submit_message) {
+    uint32_t submit_message, uint32_t pin_message) {
   if (message == 0 || select_message == 0 || highlight_message == 0 ||
-      submit_message == 0 || select_message == highlight_message ||
-      select_message == submit_message ||
-      highlight_message == submit_message) {
+      submit_message == 0 || pin_message == 0 ||
+      select_message == highlight_message || select_message == submit_message ||
+      select_message == pin_message || highlight_message == submit_message ||
+      highlight_message == pin_message || submit_message == pin_message) {
     return RendererCallbackKind::kUnsupported;
   }
   if (message == select_message) {
@@ -76,6 +80,9 @@ RendererCallbackKind GetRendererCallbackKindForMessage(
   }
   if (message == submit_message) {
     return RendererCallbackKind::kSubmit;
+  }
+  if (message == pin_message) {
+    return RendererCallbackKind::kPin;
   }
   return RendererCallbackKind::kUnsupported;
 }
@@ -91,9 +98,17 @@ bool IsRendererCallbackProvenanceCurrent(
     const RendererCallbackProvenance& expected, uint64_t received_token,
     uint64_t current_focus_epoch, int32_t current_focus_revision,
     bool secure_input, uint64_t current_output_generation) {
-  return !secure_input && received_token != 0 &&
-         received_token == expected.token &&
-         expected.focus_epoch != 0 &&
+  return received_token != 0 && received_token == expected.token &&
+         IsRendererCallbackGenerationCurrent(
+             expected, current_focus_epoch, current_focus_revision,
+             secure_input, current_output_generation);
+}
+
+bool IsRendererCallbackGenerationCurrent(
+    const RendererCallbackProvenance& expected, uint64_t current_focus_epoch,
+    int32_t current_focus_revision, bool secure_input,
+    uint64_t current_output_generation) {
+  return !secure_input && expected.focus_epoch != 0 &&
          expected.focus_epoch == current_focus_epoch &&
          expected.focus_revision == current_focus_revision &&
          expected.output_generation != 0 &&
@@ -118,6 +133,7 @@ RendererCallbackCandidateDisposition GetRendererCallbackCandidateDisposition(
     int32_t candidate_id) {
   const RendererCallbackKind kind = GetRendererCallbackKind(type);
   if (kind == RendererCallbackKind::kUnsupported ||
+      kind == RendererCallbackKind::kPin ||
       !HasRendererCallbackCandidate(output, candidate_id)) {
     return RendererCallbackCandidateDisposition::kReject;
   }

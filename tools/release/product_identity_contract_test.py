@@ -297,6 +297,13 @@ class ProductIdentityContractTest(unittest.TestCase):
         socket_path = read("src/zenz/zenz_unix_socket_path.cc")
         self.assertIn('"/tmp/mozkey-ibg_zenz_"', socket_path)
         self.assertNotIn('"/tmp/mozc_zenz_"', socket_path)
+        self.assertIn('"/mozkey-ibg-zenz"', socket_path)
+        self.assertNotIn('"/mozkey-zenz"', socket_path)
+
+        identity_doc = read("docs/mozkey_ibg_product_identity.md")
+        self.assertIn("AppData/LocalLow/Mozkey IbG/zenz_feedback.tsv", identity_doc)
+        self.assertIn("~/.mozkey-ibg_zenz_scorer_pipe", identity_doc)
+        self.assertIn("$XDG_RUNTIME_DIR/mozkey-ibg-zenz", identity_doc)
 
         # TSF display attribute GUIDs added by upstream v1.0.0.
         display_attributes = read(

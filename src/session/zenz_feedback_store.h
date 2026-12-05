@@ -216,6 +216,13 @@ class ZenzFeedbackStore {
                                        absl::string_view value);
 };
 
+#if defined(_WIN32)
+namespace internal {
+bool IsDefaultZenzFeedbackProfileDirectory(
+    const std::wstring& profile_dir, const std::wstring& user_profile);
+}  // namespace internal
+#endif  // defined(_WIN32)
+
 }  // namespace session
 }  // namespace mozc
 

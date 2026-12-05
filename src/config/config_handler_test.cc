@@ -50,6 +50,7 @@
 #include "base/file_util.h"
 #include "base/system_util.h"
 #include "base/thread.h"
+#include "config/external_dictionary_config.h"
 #include "protocol/config.pb.h"
 #include "testing/gmock.h"
 #include "testing/gunit.h"
@@ -86,8 +87,9 @@ void SetMozkeyProductDefaultsForTesting(Config* config) {
   config->set_use_cycle_segmentation_shortcut(true);
   // Mozkey product defaults.
   config->set_use_live_conversion(true);
+  config->set_show_live_conversion_ruby_window(true);
   config->set_show_candidate_window_on_initial_conversion(true);
-  config->set_use_direct_commit(true);
+  config->set_use_direct_commit(false);
   config->set_direct_commit_key(kExpectedMozkeyDirectCommitKey);
   config->set_use_zenz_live_correction(true);
   config->set_use_zenz_feedback_learning(true);
@@ -100,7 +102,7 @@ void SetMozkeyProductDefaultsForTesting(Config* config) {
   config->set_zenz_feedback_min_key_length(7);
   config->set_use_zenz_auto_block_rejected_correction(true);
   config->set_use_zenz_live_correction_right_context(true);
-  config->set_use_realtime_conversion(true);
+  config->set_use_realtime_conversion(false);
 #ifdef _WIN32
   config->set_dim_pending_roman_input(false);
   config->set_pending_roman_dimness_percent(85);
@@ -109,6 +111,15 @@ void SetMozkeyProductDefaultsForTesting(Config* config) {
   config->set_use_custom_preedit_target_underline_color(true);
   config->set_preedit_target_underline_color(0xc1a5ab);
 #endif  // _WIN32
+  // English preset values are product defaults resolved by normalization.
+  // Use the same source of truth when checking SetConfig() round-tripping.
+  const Config english_defaults = ConfigHandler::GetProductDefaultConfig();
+  config->set_enable_english_input_exceptions(
+      english_defaults.enable_english_input_exceptions());
+  config->set_auto_update_english_presets(
+      english_defaults.auto_update_english_presets());
+  config->mutable_english_input_exceptions()->CopyFrom(
+      english_defaults.english_input_exceptions());
 }
 
 void ExpectMozkeyProductDefaults(const Config& config) {
@@ -122,7 +133,8 @@ void ExpectMozkeyProductDefaults(const Config& config) {
   EXPECT_TRUE(config.use_typing_correction());
   EXPECT_TRUE(config.use_cycle_segmentation_shortcut());
 
-  EXPECT_TRUE(config.use_direct_commit());
+  EXPECT_TRUE(config.has_use_direct_commit());
+  EXPECT_FALSE(config.use_direct_commit());
   EXPECT_EQ(config.direct_commit_key(), kExpectedMozkeyDirectCommitKey);
 
   EXPECT_TRUE(config.use_zenz_live_correction());
@@ -148,9 +160,10 @@ void ExpectMozkeyProductDefaults(const Config& config) {
   EXPECT_EQ(config.zenz_live_correction_right_context_length(), 6);
 
   EXPECT_EQ(config.history_learning_level(), Config::DEFAULT_HISTORY);
+  EXPECT_FALSE(config.preserve_learning_on_commit_undo());
   EXPECT_TRUE(config.use_history_suggest());
   EXPECT_TRUE(config.use_dictionary_suggest());
-  EXPECT_TRUE(config.use_realtime_conversion());
+  EXPECT_FALSE(config.use_realtime_conversion());
 #ifdef _WIN32
   EXPECT_FALSE(config.dim_pending_roman_input());
   EXPECT_EQ(config.pending_roman_dimness_percent(), 85);
@@ -162,6 +175,203 @@ void ExpectMozkeyProductDefaults(const Config& config) {
   EXPECT_EQ(config.zenz_live_correction_underline_color(), 0xc4dc6c);
 #endif  // _WIN32
   EXPECT_EQ(config.suggestions_size(), 3);
+}
+
+TEST_F(ConfigHandlerTest, DisplayRefreshIgnoresOnlyGeneratedMetadata) {
+  Config requested;
+  requested.set_verbose_level(0);
+  Config committed;
+  auto* general = committed.mutable_general_config();
+  general->set_config_version(1);
+  general->set_last_modified_time(123);
+  general->set_last_modified_product_version("1.1.0");
+  general->set_platform("Windows");
+  EXPECT_FALSE(ConfigHandler::RequiresDisplayRefresh(requested, committed));
+
+  general->set_ui_locale("ja");
+  EXPECT_TRUE(ConfigHandler::RequiresDisplayRefresh(requested, committed));
+  general->clear_ui_locale();
+  committed.set_verbose_level(1);
+  EXPECT_TRUE(ConfigHandler::RequiresDisplayRefresh(requested, committed));
+  committed.clear_verbose_level();
+  committed.set_use_emoji_conversion(!requested.use_emoji_conversion());
+  EXPECT_TRUE(ConfigHandler::RequiresDisplayRefresh(requested, committed));
+  committed.clear_use_emoji_conversion();
+  committed.set_custom_roman_table("a\tあ\n");
+  EXPECT_TRUE(ConfigHandler::RequiresDisplayRefresh(requested, committed));
+}
+
+TEST_F(ConfigHandlerTest, PreserveLearningOnCommitUndoRoundTrip) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::string config_file =
+      FileUtil::JoinPath(temp_dir.path(), "preserve_commit_learning.db");
+  ASSERT_OK(FileUtil::UnlinkIfExists(config_file));
+  ConfigHandler::SetConfigFileNameForTesting(config_file);
+  ConfigHandler::Reload();
+
+  Config config = ConfigHandler::GetCopiedConfig();
+  EXPECT_FALSE(config.preserve_learning_on_commit_undo());
+  config.set_preserve_learning_on_commit_undo(true);
+  ConfigHandler::SetConfig(config);
+  EXPECT_TRUE(ConfigHandler::GetCopiedConfig()
+                  .preserve_learning_on_commit_undo());
+  config.set_preserve_learning_on_commit_undo(false);
+  ConfigHandler::SetConfig(config);
+  EXPECT_FALSE(ConfigHandler::GetCopiedConfig()
+                   .preserve_learning_on_commit_undo());
+}
+
+TEST_F(ConfigHandlerTest, ExternalDictionaryMultiplePathsRoundTrip) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::string config_file =
+      FileUtil::JoinPath(temp_dir.path(), "external_dictionary_multi.db");
+  ConfigHandler::SetConfigFileNameForTesting(config_file);
+  ConfigHandler::Reload();
+  Config config = ConfigHandler::GetCopiedConfig();
+  config.set_enable_external_dictionary(true);
+  config.set_external_dictionary_path("/tmp/first.tsv");
+  config.add_external_dictionary_paths("/tmp/first.tsv");
+  config.add_external_dictionary_paths("/tmp/second.tsv");
+  ConfigHandler::SetConfig(config);
+  ConfigHandler::Reload();
+  const Config persisted = ConfigHandler::GetCopiedConfig();
+  ASSERT_EQ(persisted.external_dictionary_paths_size(), 2);
+  EXPECT_EQ(persisted.external_dictionary_paths(0), "/tmp/first.tsv");
+  EXPECT_EQ(persisted.external_dictionary_paths(1), "/tmp/second.tsv");
+  EXPECT_EQ(persisted.external_dictionary_path(), "/tmp/first.tsv");
+  EXPECT_TRUE(persisted.enable_external_dictionary());
+}
+
+TEST_F(ConfigHandlerTest, ExternalDictionarySettingsRoundTrip) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::string config_file =
+      FileUtil::JoinPath(temp_dir.path(), "external_dictionary_settings.db");
+  ConfigHandler::SetConfigFileNameForTesting(config_file);
+  ConfigHandler::Reload();
+
+  Config config = ConfigHandler::GetCopiedConfig();
+  EXPECT_FALSE(config.enable_external_dictionary());
+  EXPECT_TRUE(config.external_dictionary_path().empty());
+  config.set_enable_external_dictionary(true);
+  config.set_external_dictionary_path("/tmp/社員名簿.tsv");
+  ConfigHandler::SetConfig(config);
+  ConfigHandler::Reload();
+  const Config persisted = ConfigHandler::GetCopiedConfig();
+  EXPECT_TRUE(persisted.enable_external_dictionary());
+  EXPECT_EQ(persisted.external_dictionary_path(), "/tmp/社員名簿.tsv");
+}
+
+TEST_F(ConfigHandlerTest, ExternalDictionaryLegacySettingsDefaultToExact) {
+  Config config;
+  config.set_external_dictionary_path("legacy.tsv");
+  auto sources = GetExternalDictionarySources(config);
+  ASSERT_EQ(sources.size(), 1);
+  EXPECT_EQ(sources[0].path(), "legacy.tsv");
+  EXPECT_TRUE(sources[0].display_name().empty());
+  EXPECT_EQ(sources[0].match_mode(), ExternalDictionarySourceOptions::EXACT);
+
+  config.add_external_dictionary_paths("first.tsv");
+  config.add_external_dictionary_paths("second.tsv");
+  sources = GetExternalDictionarySources(config);
+  ASSERT_EQ(sources.size(), 2);
+  EXPECT_EQ(sources[0].path(), "first.tsv");
+  EXPECT_EQ(sources[1].path(), "second.tsv");
+  EXPECT_EQ(sources[1].match_mode(), ExternalDictionarySourceOptions::EXACT);
+}
+
+TEST_F(ConfigHandlerTest, ExternalDictionaryMetadataIsKeyedByRegisteredPath) {
+  Config config;
+  config.add_external_dictionary_paths("first.tsv");
+  config.add_external_dictionary_paths("");
+  config.add_external_dictionary_paths("second.tsv");
+  config.add_external_dictionary_paths("first.tsv");
+  auto* second = config.add_external_dictionary_source_options();
+  second->set_path("second.tsv");
+  second->set_display_name("製品一覧");
+  second->set_match_mode(ExternalDictionarySourceOptions::EXACT_AND_PREFIX);
+  auto* stale = config.add_external_dictionary_source_options();
+  stale->set_path("removed.tsv");
+  stale->set_match_mode(ExternalDictionarySourceOptions::EXACT_AND_PREFIX);
+  auto* duplicate = config.add_external_dictionary_source_options();
+  duplicate->set_path("second.tsv");
+  duplicate->set_display_name("duplicate");
+
+  const auto sources = GetExternalDictionarySources(config);
+  ASSERT_EQ(sources.size(), 2);
+  EXPECT_EQ(sources[0].path(), "first.tsv");
+  EXPECT_TRUE(sources[0].display_name().empty());
+  EXPECT_EQ(sources[0].match_mode(), ExternalDictionarySourceOptions::EXACT);
+  EXPECT_EQ(sources[1].path(), "second.tsv");
+  EXPECT_EQ(sources[1].display_name(), "製品一覧");
+  EXPECT_EQ(sources[1].match_mode(),
+            ExternalDictionarySourceOptions::EXACT_AND_PREFIX);
+}
+
+TEST_F(ConfigHandlerTest, ExternalDictionaryMetadataRoundTripAndRemoval) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::string config_file =
+      FileUtil::JoinPath(temp_dir.path(), "external_dictionary_options.db");
+  ConfigHandler::SetConfigFileNameForTesting(config_file);
+  ConfigHandler::Reload();
+  Config config = ConfigHandler::GetCopiedConfig();
+  config.set_enable_external_dictionary(false);
+  std::vector<ExternalDictionarySourceOptions> sources(2);
+  sources[0].set_path("/tmp/商品.tsv");
+  sources[0].set_display_name("商品マスター");
+  sources[0].set_match_mode(ExternalDictionarySourceOptions::EXACT_AND_PREFIX);
+  sources[1].set_path("/tmp/customers.tsv");
+  sources[1].set_display_name("顧客番号");
+  SetExternalDictionarySources(sources, &config);
+  ConfigHandler::SetConfig(config);
+  ConfigHandler::Reload();
+  config = ConfigHandler::GetCopiedConfig();
+  EXPECT_FALSE(config.enable_external_dictionary());
+  EXPECT_EQ(config.external_dictionary_path(), sources[0].path());
+  auto persisted = GetExternalDictionarySources(config);
+  ASSERT_EQ(persisted.size(), 2);
+  EXPECT_EQ(persisted[0].display_name(), "商品マスター");
+  EXPECT_EQ(persisted[0].match_mode(),
+            ExternalDictionarySourceOptions::EXACT_AND_PREFIX);
+  EXPECT_EQ(persisted[1].display_name(), "顧客番号");
+  EXPECT_EQ(persisted[1].match_mode(), ExternalDictionarySourceOptions::EXACT);
+
+  SetExternalDictionarySources({persisted[1], persisted[0]}, &config);
+  ConfigHandler::SetConfig(config);
+  ConfigHandler::Reload();
+  config = ConfigHandler::GetCopiedConfig();
+  persisted = GetExternalDictionarySources(config);
+  ASSERT_EQ(persisted.size(), 2);
+  EXPECT_EQ(config.external_dictionary_path(), "/tmp/customers.tsv");
+  EXPECT_EQ(persisted[0].display_name(), "顧客番号");
+  EXPECT_EQ(persisted[1].match_mode(),
+            ExternalDictionarySourceOptions::EXACT_AND_PREFIX);
+
+  SetExternalDictionarySources({persisted[0]}, &config);
+  ConfigHandler::SetConfig(config);
+  ConfigHandler::Reload();
+  config = ConfigHandler::GetCopiedConfig();
+  ASSERT_EQ(config.external_dictionary_source_options_size(), 1);
+  ASSERT_EQ(config.external_dictionary_paths_size(), 1);
+  EXPECT_EQ(config.external_dictionary_source_options(0).path(),
+            "/tmp/customers.tsv");
+  SetExternalDictionarySources({}, &config);
+  EXPECT_TRUE(config.external_dictionary_path().empty());
+  EXPECT_EQ(config.external_dictionary_paths_size(), 0);
+  EXPECT_EQ(config.external_dictionary_source_options_size(), 0);
+}
+
+TEST_F(ConfigHandlerTest, ExternalDictionarySourceCountIsBounded) {
+  Config config;
+  std::vector<ExternalDictionarySourceOptions> sources;
+  for (int i = 0; i < 33; ++i) {
+    const std::string path = absl::StrCat(i, ".tsv");
+    sources.emplace_back().set_path(path);
+    config.add_external_dictionary_paths(path);
+  }
+  EXPECT_EQ(GetExternalDictionarySources(config).size(), 32);
+  SetExternalDictionarySources(sources, &config);
+  EXPECT_EQ(config.external_dictionary_paths_size(), 32);
+  EXPECT_EQ(config.external_dictionary_source_options_size(), 32);
 }
 
 TEST_F(ConfigHandlerTest, SetConfig) {
@@ -793,6 +1003,86 @@ TEST_F(ConfigHandlerTest, MissingConfigUsesMozkeyProductDefaults) {
   EXPECT_TRUE(output.zenz_live_correction_device().empty());
 }
 
+TEST_F(ConfigHandlerTest, PunctuationConversionOverridesLiveConversion) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::string config_file =
+      FileUtil::JoinPath(temp_dir.path(), "punctuation_conversion.db");
+  ASSERT_OK(FileUtil::UnlinkIfExists(config_file));
+  ConfigHandler::SetConfigFileNameForTesting(config_file);
+
+  Config input;
+  input.set_use_auto_conversion(true);
+  input.set_auto_conversion_key(Config::AUTO_CONVERSION_TOUTEN);
+  input.set_use_live_conversion(true);
+  input.set_use_zenz_live_correction(true);
+  ConfigHandler::SetConfig(input);
+  ConfigHandler::Reload();
+  Config output = ConfigHandler::GetCopiedConfig();
+  EXPECT_TRUE(output.use_auto_conversion());
+  EXPECT_FALSE(output.use_live_conversion());
+  EXPECT_TRUE(output.use_zenz_live_correction());
+  EXPECT_EQ(output.auto_conversion_key(), Config::AUTO_CONVERSION_TOUTEN);
+
+  // Switching back to live conversion must retain the Zenz preference.
+  output.set_use_auto_conversion(false);
+  output.set_use_live_conversion(true);
+  ConfigHandler::SetConfig(output);
+  ConfigHandler::Reload();
+  output = ConfigHandler::GetCopiedConfig();
+  EXPECT_FALSE(output.use_auto_conversion());
+  EXPECT_TRUE(output.use_live_conversion());
+  EXPECT_TRUE(output.use_zenz_live_correction());
+}
+
+TEST_F(ConfigHandlerTest, PunctuationConversionNormalizesLegacyConfigOnReload) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::string config_file =
+      FileUtil::JoinPath(temp_dir.path(), "punctuation_legacy.db");
+  ASSERT_OK(FileUtil::UnlinkIfExists(config_file));
+  ConfigHandler::SetConfigFileNameForTesting(config_file);
+
+  // A legacy config may omit the field that Mozkey now defaults to true.
+  for (const bool explicit_live : {false, true}) {
+    Config input;
+    input.set_use_auto_conversion(true);
+    input.set_use_zenz_live_correction(false);
+    if (explicit_live) {
+      input.set_use_live_conversion(true);
+    }
+    {
+      std::ofstream ofs(config_file, std::ios::binary | std::ios::trunc);
+      ASSERT_TRUE(ofs);
+      ASSERT_TRUE(input.SerializeToOstream(&ofs));
+    }
+    ConfigHandler::Reload();
+    const Config output = ConfigHandler::GetCopiedConfig();
+    EXPECT_TRUE(output.use_auto_conversion());
+    EXPECT_FALSE(output.use_live_conversion());
+    EXPECT_FALSE(output.use_zenz_live_correction());
+  }
+}
+
+TEST_F(ConfigHandlerTest, DirectCommitExplicitPreferenceSurvivesReload) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::string config_file =
+      FileUtil::JoinPath(temp_dir.path(), "direct_commit_preference.db");
+  ASSERT_OK(FileUtil::UnlinkIfExists(config_file));
+  ConfigHandler::SetConfigFileNameForTesting(config_file);
+  ConfigHandler::Reload();
+
+  for (const bool enabled : {true, false}) {
+    Config input = ConfigHandler::GetCopiedConfig();
+    input.set_use_direct_commit(enabled);
+    input.set_direct_commit_key(Config::DIRECT_COMMIT_QUESTION_MARK);
+    ConfigHandler::SetConfig(input);
+    ConfigHandler::Reload();
+    const Config output = ConfigHandler::GetCopiedConfig();
+    EXPECT_TRUE(output.has_use_direct_commit());
+    EXPECT_EQ(output.use_direct_commit(), enabled);
+    EXPECT_EQ(output.direct_commit_key(), Config::DIRECT_COMMIT_QUESTION_MARK);
+  }
+}
+
 TEST_F(ConfigHandlerTest, MozkeyProductDefaultsPreserveExplicitSettings) {
   TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
   const std::string config_file =
@@ -822,7 +1112,7 @@ TEST_F(ConfigHandlerTest, MozkeyProductDefaultsPreserveExplicitSettings) {
   input.set_zenz_feedback_min_key_length(4);
   input.set_use_zenz_auto_block_rejected_correction(false);
   input.set_use_zenz_live_correction_right_context(false);
-  input.set_use_realtime_conversion(false);
+  input.set_use_realtime_conversion(true);
 #ifdef _WIN32
   // Use values opposite to the product defaults so this test proves that
   // presence, not value equality, protects explicit user choices.
@@ -855,7 +1145,7 @@ TEST_F(ConfigHandlerTest, MozkeyProductDefaultsPreserveExplicitSettings) {
   EXPECT_EQ(output.zenz_feedback_min_key_length(), 4);
   EXPECT_FALSE(output.use_zenz_auto_block_rejected_correction());
   EXPECT_FALSE(output.use_zenz_live_correction_right_context());
-  EXPECT_FALSE(output.use_realtime_conversion());
+  EXPECT_TRUE(output.use_realtime_conversion());
 #ifdef _WIN32
   EXPECT_TRUE(output.dim_pending_roman_input());
   EXPECT_EQ(output.pending_roman_dimness_percent(), 40);
@@ -1043,6 +1333,153 @@ TEST_F(ConfigHandlerTest, ZenzFeedbackIndependentSettingsSurviveReload) {
   EXPECT_TRUE(persisted.use_zenz_mozc_history_learning());
 }
 
+TEST_F(ConfigHandlerTest, CompareAndSetConfigReturnsCommittedSnapshot) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::string file = FileUtil::JoinPath(temp_dir.path(), "cas.db");
+  ConfigHandler::SetConfigFileNameForTesting(file);
+  using Result = ConfigHandler::UpdateResult;
+  const Config initial = ConfigHandler::GetCopiedConfig();
+  Config pending = initial;
+  pending.set_use_emoji_conversion(!initial.use_emoji_conversion());
+  Config committed;
+  ASSERT_EQ(ConfigHandler::CompareAndSetConfig(initial, pending, &committed),
+            Result::kSuccess);
+  EXPECT_EQ(committed.SerializeAsString(),
+            ConfigHandler::GetCopiedConfig().SerializeAsString());
+  EXPECT_TRUE(committed.general_config().has_last_modified_time());
+  EXPECT_EQ(committed.use_emoji_conversion(), pending.use_emoji_conversion());
+
+  // Stale writers cannot overwrite the first save.
+  Config untouched;
+  untouched.set_verbose_level(42);
+  EXPECT_EQ(ConfigHandler::CompareAndSetConfig(initial, initial, &untouched),
+            Result::kConflict);
+  EXPECT_EQ(untouched.verbose_level(), 42);
+  EXPECT_EQ(ConfigHandler::GetCopiedConfig().SerializeAsString(),
+            committed.SerializeAsString());
+
+  // A second apply from the exact acknowledgement succeeds, including a reset
+  // whose edit base is deliberately independent of the server snapshot.
+  const Config defaults = ConfigHandler::GetProductDefaultConfig();
+  Config second;
+  ASSERT_EQ(ConfigHandler::CompareAndSetConfig(committed, defaults, &second),
+            Result::kSuccess);
+  EXPECT_EQ(second.SerializeAsString(),
+            ConfigHandler::GetCopiedConfig().SerializeAsString());
+  Config same;
+  ASSERT_EQ(ConfigHandler::CompareAndSetConfig(second, second, &same),
+            Result::kSuccess);
+  EXPECT_EQ(second.SerializeAsString(), same.SerializeAsString());
+}
+
+TEST_F(ConfigHandlerTest, CompareAndSetConfigNoOpDoesNotRepublish) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  ConfigHandler::SetConfigFileNameForTesting(
+      FileUtil::JoinPath(temp_dir.path(), "cas_no_op.db"));
+  using Result = ConfigHandler::UpdateResult;
+  const Config initial = ConfigHandler::GetCopiedConfig();
+  Config requested = initial;
+  requested.set_use_emoji_conversion(!initial.use_emoji_conversion());
+  Config first;
+  ASSERT_EQ(ConfigHandler::CompareAndSetConfig(initial, requested, &first),
+            Result::kSuccess);
+  const auto published = ConfigHandler::GetSharedConfig();
+  Config same = first;
+  same.mutable_general_config()->set_last_modified_time(1);
+  same.mutable_general_config()->set_last_modified_product_version("old");
+  same.mutable_general_config()->set_platform("old");
+#ifdef NDEBUG
+  same.set_verbose_level(0);
+#endif
+  Config committed;
+  ASSERT_EQ(ConfigHandler::CompareAndSetConfig(first, same, &committed),
+            Result::kSuccess);
+  EXPECT_EQ(ConfigHandler::GetSharedConfig(), published);
+  EXPECT_EQ(committed.SerializeAsString(), first.SerializeAsString());
+
+  ConfigHandler::Reload();
+  const auto reloaded = ConfigHandler::GetSharedConfig();
+  ASSERT_EQ(ConfigHandler::CompareAndSetConfig(*reloaded, same, &committed),
+            Result::kSuccess);
+  EXPECT_EQ(ConfigHandler::GetSharedConfig(), reloaded);
+}
+
+TEST_F(ConfigHandlerTest, CompareAndSetConfigWriteFailureDoesNotPublish) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::string file = FileUtil::JoinPath(
+      FileUtil::JoinPath(temp_dir.path(), "missing_parent"), "config.db");
+  ConfigHandler::SetConfigFileNameForTesting(file);
+  const Config initial = ConfigHandler::GetCopiedConfig();
+  Config pending = initial;
+  pending.set_use_emoji_conversion(!initial.use_emoji_conversion());
+  Config committed;
+  committed.set_verbose_level(42);
+  using Result = ConfigHandler::UpdateResult;
+  EXPECT_EQ(ConfigHandler::CompareAndSetConfig(initial, pending, &committed),
+            Result::kFailure);
+  EXPECT_EQ(ConfigHandler::GetCopiedConfig().SerializeAsString(),
+            initial.SerializeAsString());
+  EXPECT_EQ(committed.verbose_level(), 42);
+  EXPECT_EQ(ConfigHandler::CompareAndSetConfig(initial, pending, &committed),
+            Result::kFailure);
+}
+
+TEST_F(ConfigHandlerTest, LegacyConfigWriteFailureAppliesAndRetries) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::string parent = FileUtil::JoinPath(temp_dir.path(), "missing_parent");
+  const std::string file = FileUtil::JoinPath(parent, "config.db");
+  ConfigHandler::SetConfigFileNameForTesting(file);
+  Config pending = ConfigHandler::GetCopiedConfig();
+  pending.set_incognito_mode(true);
+  EXPECT_FALSE(ConfigHandler::SetConfig(pending));
+  const Config runtime = ConfigHandler::GetCopiedConfig();
+  EXPECT_TRUE(runtime.incognito_mode());
+  // The identical runtime value is not a persisted no-op.
+  EXPECT_FALSE(ConfigHandler::SetConfig(runtime));
+  Config committed;
+  using Result = ConfigHandler::UpdateResult;
+  const Config before_retry = ConfigHandler::GetCopiedConfig();
+  EXPECT_EQ(ConfigHandler::CompareAndSetConfig(before_retry, before_retry,
+                                               &committed),
+            Result::kFailure);
+  ASSERT_TRUE(FileUtil::CreateDirectory(parent).ok());
+  const Config current = ConfigHandler::GetCopiedConfig();
+  ASSERT_EQ(ConfigHandler::CompareAndSetConfig(current, current, &committed),
+            Result::kSuccess);
+  ConfigHandler::Reload();
+  EXPECT_TRUE(ConfigHandler::GetCopiedConfig().incognito_mode());
+}
+
+TEST_F(ConfigHandlerTest, CompareAndSetConfigAllowsOnlyOneConcurrentWriter) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::string file = FileUtil::JoinPath(temp_dir.path(), "concurrent.db");
+  ConfigHandler::SetConfigFileNameForTesting(file);
+  const Config initial = ConfigHandler::GetCopiedConfig();
+  Config a = initial;
+  a.set_use_emoji_conversion(!initial.use_emoji_conversion());
+  Config b = initial;
+  b.set_incognito_mode(!initial.incognito_mode());
+  using Result = ConfigHandler::UpdateResult;
+  Result result_a = Result::kFailure;
+  Result result_b = Result::kFailure;
+  absl::Notification start;
+  Thread first([&] {
+    start.WaitForNotification();
+    Config committed;
+    result_a = ConfigHandler::CompareAndSetConfig(initial, a, &committed);
+  });
+  Thread second([&] {
+    start.WaitForNotification();
+    Config committed;
+    result_b = ConfigHandler::CompareAndSetConfig(initial, b, &committed);
+  });
+  start.Notify();
+  first.Join();
+  second.Join();
+  EXPECT_TRUE((result_a == Result::kSuccess && result_b == Result::kConflict) ||
+              (result_b == Result::kSuccess && result_a == Result::kConflict));
+}
+
 TEST_F(ConfigHandlerTest, SetMetadata) {
   auto make_Config_with_clock = [](int seconds, bool incognito) {
     Config input = ConfigHandler::DefaultConfig();
@@ -1176,6 +1613,7 @@ TEST_F(ConfigHandlerTest, GetDefaultConfig) {
 #endif  // __APPLE__ || OS_CHROMEOS
 
   EXPECT_FALSE(output.has_use_live_conversion());
+  EXPECT_FALSE(output.has_show_live_conversion_ruby_window());
   EXPECT_FALSE(output.has_show_candidate_window_on_initial_conversion());
   EXPECT_FALSE(output.has_use_direct_commit());
   EXPECT_FALSE(output.has_direct_commit_key());
@@ -1368,6 +1806,164 @@ TEST_F(ConfigHandlerTest, GetSharedConfig) {
 
   auto config4 = ConfigHandler::GetSharedConfig();
   EXPECT_EQ(config3, config4);
+}
+
+// Missing is not an explicit user choice: old profiles enable the feature on
+// upgrade. A saved false remains false; neither normalization nor reload may
+// rewrite the original config file merely to resolve this default.
+TEST_F(ConfigHandlerTest, EnglishFeatureUpgradeDefaultAndExplicitChoices) {
+  for (const int state : {-1, 0, 1}) {
+    TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+    const std::string file = FileUtil::JoinPath(
+        temp_dir.path(), "english_feature_upgrade.db");
+    Config legacy;
+    if (state >= 0) {
+      legacy.set_enable_english_input_exceptions(state == 1);
+    }
+    const std::string serialized = legacy.SerializeAsString();
+    {
+      std::ofstream ofs(file, std::ios::binary | std::ios::trunc);
+      ASSERT_TRUE(ofs);
+      ofs.write(serialized.data(), serialized.size());
+      ASSERT_TRUE(ofs);
+    }
+    ConfigHandler::SetConfigFileNameForTesting(file);
+    const Config loaded = ConfigHandler::GetCopiedConfig();
+    EXPECT_EQ(loaded.enable_english_input_exceptions(), state != 0);
+    EXPECT_TRUE(loaded.has_enable_english_input_exceptions());
+    ConfigHandler::Reload();
+    EXPECT_EQ(ConfigHandler::GetCopiedConfig()
+                  .enable_english_input_exceptions(), state != 0);
+    std::ifstream ifs(file, std::ios::binary);
+    ASSERT_TRUE(ifs);
+    Config persisted;
+    ASSERT_TRUE(persisted.ParseFromIstream(&ifs));
+    EXPECT_EQ(persisted.has_enable_english_input_exceptions(), state >= 0);
+    if (state >= 0) {
+      EXPECT_EQ(persisted.enable_english_input_exceptions(), state == 1);
+    }
+  }
+}
+
+TEST_F(ConfigHandlerTest, EnglishPresetsDefaultOnAndCatalogIsConservative) {
+  const Config defaults = ConfigHandler::GetProductDefaultConfig();
+  EXPECT_TRUE(defaults.enable_english_input_exceptions());
+  EXPECT_TRUE(defaults.auto_update_english_presets());
+  const auto& catalog = ConfigHandler::RecommendedEnglishInputExceptions();
+  ASSERT_FALSE(catalog.empty());
+  ASSERT_EQ(defaults.english_input_exceptions_size(), catalog.size());
+  absl::flat_hash_set<std::string> ids;
+  int automatic = 0;
+  int candidate_only = 0;
+  for (const auto& row : defaults.english_input_exceptions()) {
+    ASSERT_TRUE(ids.insert(row.system_preset_id()).second);
+    EXPECT_EQ(row.input(), row.system_preset_id());
+    EXPECT_TRUE(row.enabled());
+    EXPECT_GE(row.input().size(), 2);
+    EXPECT_LE(row.input().size(), 64);
+    EXPECT_FALSE(row.preferred().empty());
+    EXPECT_LE(row.preferred().size(), 128);
+    for (const unsigned char c : row.input()) {
+      EXPECT_GE(c, 'a');
+      EXPECT_LE(c, 'z');
+    }
+    for (const unsigned char c : row.preferred()) {
+      EXPECT_GE(c, 0x21);
+      EXPECT_LE(c, 0x7e);
+    }
+    if (row.behavior() == Config::EnglishInputException::AUTO_ASCII) {
+      ++automatic;
+    } else {
+      EXPECT_EQ(row.behavior(),
+                Config::EnglishInputException::CANDIDATE_ONLY);
+      ++candidate_only;
+    }
+  }
+  EXPECT_EQ(automatic + candidate_only,
+            defaults.english_input_exceptions_size());
+}
+
+TEST_F(ConfigHandlerTest, YouTubePresetUsesAutomaticAsciiMode) {
+  const Config defaults = ConfigHandler::GetProductDefaultConfig();
+  int youtube_count = 0;
+  for (const auto& entry : defaults.english_input_exceptions()) {
+    if (entry.input() != "youtube") {
+      continue;
+    }
+    ++youtube_count;
+    EXPECT_EQ(entry.preferred(), "YouTube");
+    EXPECT_TRUE(entry.enabled());
+    EXPECT_EQ(entry.system_preset_id(), "youtube");
+    EXPECT_EQ(entry.behavior(), Config::EnglishInputException::AUTO_ASCII);
+  }
+  EXPECT_EQ(youtube_count, 1);
+}
+
+TEST_F(ConfigHandlerTest, EnglishPresetsRespectCustomEditsAndTombstones) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::string file =
+      FileUtil::JoinPath(temp_dir.path(), "english_presets_custom.db");
+  ConfigHandler::SetConfigFileNameForTesting(file);
+  Config config = ConfigHandler::GetProductDefaultConfig();
+  ASSERT_GT(config.english_input_exceptions_size(), 0);
+  const std::string key = config.english_input_exceptions(0).input();
+  auto* row = config.mutable_english_input_exceptions(0);
+  row->set_preferred("CustomPreferred");
+  row->clear_system_preset_id();
+  config.add_suppressed_english_preset_ids(key);
+  const int expected_count = config.english_input_exceptions_size();
+  ConfigHandler::SetConfig(config);
+  const Config first = ConfigHandler::GetCopiedConfig();
+  ASSERT_EQ(first.english_input_exceptions_size(), expected_count);
+  bool found = false;
+  for (const auto& entry : first.english_input_exceptions()) {
+    if (entry.input() == key) {
+      EXPECT_EQ(entry.preferred(), "CustomPreferred");
+      EXPECT_TRUE(entry.system_preset_id().empty());
+      found = true;
+    }
+  }
+  EXPECT_TRUE(found);
+  ConfigHandler::Reload();
+  const Config restored = ConfigHandler::GetCopiedConfig();
+  EXPECT_EQ(restored.english_input_exceptions_size(), expected_count);
+  bool still_custom = false;
+  for (const auto& entry : restored.english_input_exceptions()) {
+    if (entry.input() == key && entry.preferred() == "CustomPreferred" &&
+        entry.system_preset_id().empty()) {
+      still_custom = true;
+    }
+  }
+  EXPECT_TRUE(still_custom);
+}
+
+TEST_F(ConfigHandlerTest, EnglishPresetDeletionAndAutoUpdateOff) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::string file =
+      FileUtil::JoinPath(temp_dir.path(), "english_presets_delete.db");
+  ConfigHandler::SetConfigFileNameForTesting(file);
+  Config config = ConfigHandler::GetProductDefaultConfig();
+  const int baseline = config.english_input_exceptions_size();
+  ASSERT_GT(baseline, 0);
+  const std::string removed = config.english_input_exceptions(0).input();
+  config.mutable_english_input_exceptions()->DeleteSubrange(0, 1);
+  config.add_suppressed_english_preset_ids(removed);
+  ConfigHandler::SetConfig(config);
+  ConfigHandler::Reload();
+  Config restored = ConfigHandler::GetCopiedConfig();
+  EXPECT_EQ(restored.english_input_exceptions_size(), baseline - 1);
+  for (const auto& row : restored.english_input_exceptions()) {
+    EXPECT_NE(row.input(), removed);
+  }
+  restored.set_auto_update_english_presets(false);
+  restored.clear_english_input_exceptions();
+  ConfigHandler::SetConfig(restored);
+  EXPECT_EQ(ConfigHandler::GetCopiedConfig().english_input_exceptions_size(), 0);
+  restored = ConfigHandler::GetCopiedConfig();
+  restored.set_auto_update_english_presets(true);
+  ConfigHandler::SetConfig(restored);
+  EXPECT_EQ(ConfigHandler::GetCopiedConfig().english_input_exceptions_size(),
+            baseline - 1);
 }
 
 }  // namespace

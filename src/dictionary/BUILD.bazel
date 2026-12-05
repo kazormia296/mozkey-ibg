@@ -59,6 +59,20 @@ mozc_cc_library(
     ],
 )
 
+mozc_cc_library(
+    name = "external_dictionary_manager",
+    srcs = ["external_dictionary_manager.cc"],
+    hdrs = ["external_dictionary_manager.h"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//base:file_util",
+        "//base/strings:unicode",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
 mozc_cc_test(
     name = "project_dictionary_test",
     size = "small",
@@ -69,6 +83,19 @@ mozc_cc_test(
         ":project_dictionary",
         "//testing:gunit_main",
         "@com_google_absl//absl/strings",
+    ],
+)
+
+mozc_cc_test(
+    name = "external_dictionary_manager_test",
+    size = "small",
+    srcs = ["external_dictionary_manager_test.cc"],
+    deps = [
+        ":external_dictionary_manager",
+        "//base:file_util",
+        "//base/file:temp_dir",
+        "//testing:gunit_main",
+        "//testing:mozctest",
     ],
 )
 
@@ -87,6 +114,7 @@ mozc_cc_library(
         # For //rewriter:language_aware_rewriter.
         "//rewriter:__pkg__",
         # For Zenz protection of the pinned project dictionary.
+        # For //session:session_test (real user dictionary integration).
         "//session:__pkg__",
     ],
     deps = [
@@ -119,6 +147,7 @@ mozc_cc_test(
         "//request:conversion_request",
         "//request:options",
         "//testing:gunit_main",
+        "//testing:mozctest",
         "@com_google_absl//absl/strings",
     ],
 )

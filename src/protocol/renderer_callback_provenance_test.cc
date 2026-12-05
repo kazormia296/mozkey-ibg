@@ -60,6 +60,12 @@ TEST(RendererCallbackProvenanceTest,
       kExpected, /*received_token=*/41, /*current_focus_epoch=*/7,
       /*current_focus_revision=*/3, /*secure_input=*/false,
       /*current_output_generation=*/10));
+  EXPECT_TRUE(IsRendererCallbackGenerationCurrent(
+      kExpected, /*current_focus_epoch=*/7, /*current_focus_revision=*/3,
+      /*secure_input=*/false, /*current_output_generation=*/9));
+  EXPECT_FALSE(IsRendererCallbackGenerationCurrent(
+      kExpected, /*current_focus_epoch=*/7, /*current_focus_revision=*/3,
+      /*secure_input=*/true, /*current_output_generation=*/9));
 
   constexpr RendererCallbackProvenance kUninitializedDomain = {
       .token = 41,
@@ -80,49 +86,63 @@ TEST(RendererCallbackProvenanceTest, SeparatesSelectAndHighlightDispatch) {
             RendererCallbackKind::kHighlight);
   EXPECT_EQ(GetRendererCallbackKind(SessionCommand::SUBMIT_CANDIDATE),
             RendererCallbackKind::kSubmit);
+  EXPECT_EQ(GetRendererCallbackKind(SessionCommand::PIN_CANDIDATE),
+            RendererCallbackKind::kPin);
+  EXPECT_EQ(GetRendererCallbackKind(SessionCommand::UNPIN_CANDIDATE),
+            RendererCallbackKind::kPin);
   EXPECT_EQ(GetRendererCallbackKind(SessionCommand::SUBMIT),
             RendererCallbackKind::kUnsupported);
 
   constexpr uint32_t kSelectMessage = 100;
   constexpr uint32_t kHighlightMessage = 101;
   constexpr uint32_t kSubmitMessage = 102;
+  constexpr uint32_t kPinMessage = 103;
   EXPECT_EQ(GetRendererCallbackKindForMessage(kSelectMessage, kSelectMessage,
                                               kHighlightMessage,
-                                              kSubmitMessage),
+                                              kSubmitMessage, kPinMessage),
             RendererCallbackKind::kSelect);
   EXPECT_EQ(GetRendererCallbackKindForMessage(kHighlightMessage,
                                               kSelectMessage,
                                               kHighlightMessage,
-                                              kSubmitMessage),
+                                              kSubmitMessage, kPinMessage),
             RendererCallbackKind::kHighlight);
-  EXPECT_EQ(GetRendererCallbackKindForMessage(kSubmitMessage, kSelectMessage,
-                                              kHighlightMessage,
-                                              kSubmitMessage),
+  EXPECT_EQ(GetRendererCallbackKindForMessage(
+                kSubmitMessage, kSelectMessage, kHighlightMessage,
+                kSubmitMessage, kPinMessage),
             RendererCallbackKind::kSubmit);
-  EXPECT_EQ(GetRendererCallbackKindForMessage(/*message=*/103, kSelectMessage,
+  EXPECT_EQ(GetRendererCallbackKindForMessage(
+                kPinMessage, kSelectMessage, kHighlightMessage,
+                kSubmitMessage, kPinMessage),
+            RendererCallbackKind::kPin);
+  EXPECT_EQ(GetRendererCallbackKindForMessage(/*message=*/104, kSelectMessage,
                                               kHighlightMessage,
-                                              kSubmitMessage),
+                                              kSubmitMessage, kPinMessage),
             RendererCallbackKind::kUnsupported);
   EXPECT_EQ(GetRendererCallbackKindForMessage(kSelectMessage, kSelectMessage,
-                                              kSelectMessage, kSubmitMessage),
+                                              kSelectMessage, kSubmitMessage,
+                                              kPinMessage),
             RendererCallbackKind::kUnsupported);
   EXPECT_EQ(GetRendererCallbackKindForMessage(kSelectMessage, kSelectMessage,
-                                              kHighlightMessage,
-                                              kSelectMessage),
+                                              kHighlightMessage, kSelectMessage,
+                                              kPinMessage),
             RendererCallbackKind::kUnsupported);
   EXPECT_EQ(GetRendererCallbackKindForMessage(kHighlightMessage,
                                               kSelectMessage,
                                               kHighlightMessage,
-                                              kHighlightMessage),
+                                              kHighlightMessage, kPinMessage),
             RendererCallbackKind::kUnsupported);
-  EXPECT_EQ(GetRendererCallbackKindForMessage(/*message=*/0, kSelectMessage,
-                                              kHighlightMessage,
-                                              kSubmitMessage),
+  EXPECT_EQ(GetRendererCallbackKindForMessage(
+                /*message=*/0, kSelectMessage, kHighlightMessage,
+                kSubmitMessage, kPinMessage),
             RendererCallbackKind::kUnsupported);
   EXPECT_EQ(GetRendererCallbackKindForMessage(kSelectMessage, kSelectMessage,
                                               kHighlightMessage,
-                                              /*submit_message=*/0),
+                                              kSubmitMessage,
+                                              /*pin_message=*/0),
             RendererCallbackKind::kUnsupported);
+  EXPECT_EQ(GetRendererCallbackCandidateDisposition(
+                SessionCommand::PIN_CANDIDATE, Output(), /*candidate_id=*/7),
+            RendererCallbackCandidateDisposition::kReject);
 }
 
 TEST(RendererCallbackProvenanceTest, SubmitCandidateDispatchesLikeSelect) {

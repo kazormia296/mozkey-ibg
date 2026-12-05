@@ -1245,6 +1245,57 @@ TEST_F(MozcImkInputControllerTest, handleConfig) {
       << [mock_client_.overriddenLayout UTF8String];
 }
 
+TEST_F(MozcImkInputControllerTest, SuppressLiveConversionForDictionaryTools) {
+  struct TestCase {
+    NSString *bundle_id;
+    bool suppress;
+  };
+  const TestCase cases[] = {
+      {@"io.github.kazormia296.mozkey-ibg.inputmethod.Japanese.Tool.DictionaryCostInspector",
+       true},
+      {@"io.github.kazormia296.mozkey-ibg.inputmethod.Japanese.Tool.DictionaryCostInspector.Other",
+       false},
+      {@"com.example.DictionaryCostInspector", false},
+      {@"io.github.kazormia296.mozkey-ibg.inputmethod.Japanese.Tool.DictionaryTool",
+       true},
+      {@"io.github.kazormia296.mozkey-ibg.inputmethod.Japanese.Tool.WordRegisterDialog",
+       true},
+      {@"io.github.kazormia296.mozkey-ibg.inputmethod.Japanese.Tool.ConfigDialog",
+       false},
+      {@"io.github.kazormia296.mozkey-ibg.inputmethod.Japanese.Tool.DictionaryTool.Other",
+       false},
+      {@"org.mozc.inputmethod.Japanese.Tool.DictionaryTool", false},
+      {@"com.example.DictionaryTool", false},
+      {@"com.apple.TextEdit", false},
+      {@"", false},
+  };
+  for (const auto &test : cases) {
+    SCOPED_TRACE([test.bundle_id UTF8String]);
+    ResetClientBundleIdentifier(test.bundle_id);
+    commands::Capability capability;
+    EXPECT_CALL(*mock_mozc_client_, set_client_capability(_))
+        .WillOnce(SaveArg<0>(&capability));
+    [controller_ setupCapability];
+    EXPECT_EQ(capability.suppress_live_conversion(), test.suppress);
+    EXPECT_EQ(capability.text_deletion(),
+              commands::Capability::DELETE_PRECEDING_TEXT);
+
+    // Repeated config reads must not undo the session-local policy.
+    const bool live_settings[] = {true, false, true};
+    for (bool live : live_settings) {
+      config::Config config;
+      config.set_use_live_conversion(live);
+      config.set_use_zenz_live_correction(true);
+      EXPECT_CALL(*mock_mozc_client_, GetConfig(NotNull()))
+          .WillOnce(DoAll(SetArgPointee<0>(config), Return(true)));
+      [controller_ handleConfig];
+      EXPECT_EQ(controller_.useLiveConversionForTest, live && !test.suppress);
+      EXPECT_EQ(controller_.useZenzContextAcquisitionForTest,
+                live && !test.suppress);
+    }
+  }
+}
+
 TEST_F(MozcImkInputControllerTest, DoubleTapKanaReconvert) {
   // tap (short) tap -> emit undo command
   controller_.mode = commands::HIRAGANA;
@@ -2011,6 +2062,15 @@ TEST_F(MozcImkInputControllerTest,
   [controller_ sendCommand:command];
   command.set_renderer_callback_token(0);
   [controller_ sendCommand:command];
+
+  commands::SessionCommand pin_command;
+  pin_command.set_type(commands::SessionCommand::PIN_CANDIDATE);
+  pin_command.set_id(1);
+  pin_command.set_text("candidate");
+  pin_command.set_pin_reading("かんじ");
+  [controller_ sendCommand:pin_command];
+  pin_command.set_renderer_callback_token(oldToken);
+  [controller_ sendCommand:pin_command];
 }
 
 TEST_F(MozcImkInputControllerTest,
@@ -2030,6 +2090,31 @@ TEST_F(MozcImkInputControllerTest,
 
   [controller_ sendCommand:command];
 
+  EXPECT_FALSE(sentCommand.has_renderer_callback_token());
+}
+
+TEST_F(MozcImkInputControllerTest,
+       PinCallbackAcceptsCurrentTokenAndStripsTransportField) {
+  const uint64_t currentToken = ShowCandidateWindow();
+  ASSERT_NE(currentToken, 0);
+
+  commands::SessionCommand sentCommand;
+  commands::Output response;
+  EXPECT_CALL(*mock_mozc_client_, SendCommandWithContext(_, _, NotNull()))
+      .WillOnce(DoAll(SaveArg<0>(&sentCommand), SetArgPointee<2>(response),
+                      Return(true)));
+  commands::SessionCommand command;
+  command.set_type(commands::SessionCommand::PIN_CANDIDATE);
+  command.set_id(1);
+  command.set_text("candidate");
+  command.set_pin_reading("かんじ");
+  command.set_renderer_callback_token(currentToken);
+
+  [controller_ sendCommand:command];
+
+  EXPECT_EQ(sentCommand.type(), commands::SessionCommand::PIN_CANDIDATE);
+  EXPECT_EQ(sentCommand.text(), "candidate");
+  EXPECT_EQ(sentCommand.pin_reading(), "かんじ");
   EXPECT_FALSE(sentCommand.has_renderer_callback_token());
 }
 

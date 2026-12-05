@@ -19,6 +19,10 @@ migrates a Mozc or upstream Mozkey profile.
 | Zenz runtime | Arch/source: link to distro `/usr/bin/llama-server`; deb/rpm: attested regular file at `/usr/lib/mozkey-ibg/llama-server` |
 | Zenz model | `/usr/lib/mozkey-ibg/models/zenz-v3.2-small-Q5_K_M.gguf` |
 
+Linux production Zenz continues to use `~/.mozkey-ibg_zenz_scorer_pipe`.
+Upstream v1.2.0's experimental XDG runtime endpoint at
+`$XDG_RUNTIME_DIR/mozkey-ibg-zenz` is not used by the production path.
+
 ## Relationship to upstream Mozkey's Linux isolation
 
 Upstream Mozkey 1.1.0 isolates its own Linux build from Mozc. Mozkey IbG

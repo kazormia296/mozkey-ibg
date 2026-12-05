@@ -62,6 +62,7 @@
 #include "grimodex/client_context.h"
 #include "protocol/commands.pb.h"
 #include "protocol/renderer_callback_provenance.h"
+#include "renderer/pin_callback_token.h"
 #include "win32/base/win32_window_util.h"
 #include "win32/tip/tip_display_attributes.h"
 #include "win32/tip/tip_dll_module.h"
@@ -2564,6 +2565,8 @@ class TipTextServiceImpl
         ::RegisterWindowMessage(mozc::kMessageReceiverHighlightMessageName);
     static UINT renderer_submit_callback_message =
         ::RegisterWindowMessage(mozc::kMessageReceiverSubmitMessageName);
+    static UINT renderer_pin_callback_message =
+        ::RegisterWindowMessageW(renderer::kPinCallbackMessageName);
 
     // In immersive mode the renderer runs in-process inside the host.
     // The callback is therefore posted from another thread in the same
@@ -2577,7 +2580,9 @@ class TipTextServiceImpl
              renderer_highlight_callback_message) ||
          !WindowUtil::ChangeMessageFilter(
              renderer_callback_window_handle_,
-             renderer_submit_callback_message))) {
+             renderer_submit_callback_message) ||
+         !WindowUtil::ChangeMessageFilter(renderer_callback_window_handle_,
+                                          renderer_pin_callback_message))) {
       ::DestroyWindow(renderer_callback_window_handle_);
       renderer_callback_window_handle_ = nullptr;
       return E_FAIL;
@@ -2612,11 +2617,14 @@ class TipTextServiceImpl
         ::RegisterWindowMessage(mozc::kMessageReceiverHighlightMessageName);
     static UINT renderer_submit_callback_message =
         ::RegisterWindowMessage(mozc::kMessageReceiverSubmitMessageName);
+    static UINT renderer_pin_callback_message =
+        ::RegisterWindowMessageW(renderer::kPinCallbackMessageName);
     if (window_handle == self->renderer_callback_window_handle_) {
       switch (commands::GetRendererCallbackKindForMessage(
           message, renderer_callback_message,
           renderer_highlight_callback_message,
-          renderer_submit_callback_message)) {
+          renderer_submit_callback_message,
+          renderer_pin_callback_message)) {
         case commands::RendererCallbackKind::kSelect:
           self->OnRendererCallback(commands::SessionCommand::SELECT_CANDIDATE,
                                    wparam, lparam);
@@ -2631,6 +2639,12 @@ class TipTextServiceImpl
           self->OnRendererCallback(commands::SessionCommand::SUBMIT_CANDIDATE,
                                    wparam, lparam);
           return 0;
+        case commands::RendererCallbackKind::kPin:
+          self->OnRendererCallback(
+              static_cast<commands::SessionCommand::CommandType>(
+                  static_cast<uint32_t>(wparam) & 0xFFU),
+              wparam, lparam);
+          return 0;
         case commands::RendererCallbackKind::kUnsupported:
           break;
       }
@@ -2640,7 +2654,16 @@ class TipTextServiceImpl
 
   void OnRendererCallback(commands::SessionCommand::CommandType type,
                           WPARAM wparam, LPARAM lparam) {
-    const uint64_t callback_token = static_cast<uint64_t>(wparam);
+    const commands::RendererCallbackKind callback_kind =
+        commands::GetRendererCallbackKind(type);
+    if (callback_kind == commands::RendererCallbackKind::kUnsupported) {
+      return;
+    }
+    const bool is_pin_callback =
+        callback_kind == commands::RendererCallbackKind::kPin;
+    const uint64_t callback_token =
+        is_pin_callback ? renderer_callback_token_
+                        : static_cast<uint64_t>(wparam);
     const std::shared_ptr<TipThreadContext> thread_context =
         GetThreadContextLease();
     wil::com_ptr_nothrow<ITfThreadMgr> thread_manager = thread_mgr_;
@@ -2653,21 +2676,32 @@ class TipTextServiceImpl
         .focus_revision = renderer_callback_focus_revision_,
         .output_generation = renderer_callback_output_generation_,
     };
-    const auto is_current = [this, callback_token, &thread_context]() {
+    const auto is_current =
+        [this, callback_token, is_pin_callback, &thread_context]() {
       const commands::RendererCallbackProvenance current_provenance = {
           .token = renderer_callback_token_,
           .focus_epoch = renderer_callback_focus_epoch_,
           .focus_revision = renderer_callback_focus_revision_,
           .output_generation = renderer_callback_output_generation_,
       };
-      return IsCurrentActivation(thread_context) &&
-             commands::IsRendererCallbackProvenanceCurrent(
-                 current_provenance, callback_token,
-                 thread_context->GetGrimodexFocusEpoch(),
-                 thread_context->GetFocusRevision(),
-                 thread_context->GetInputModeManager()
-                     ->IsPasswordInputScope(),
-                 renderer_callback_output_generation_);
+      if (!IsCurrentActivation(thread_context)) {
+        return false;
+      }
+      const uint64_t current_focus_epoch =
+          thread_context->GetGrimodexFocusEpoch();
+      const int32_t current_focus_revision =
+          thread_context->GetFocusRevision();
+      const bool secure_input =
+          thread_context->GetInputModeManager()->IsPasswordInputScope();
+      if (is_pin_callback) {
+        return commands::IsRendererCallbackGenerationCurrent(
+            current_provenance, current_focus_epoch, current_focus_revision,
+            secure_input, renderer_callback_output_generation_);
+      }
+      return commands::IsRendererCallbackProvenanceCurrent(
+          current_provenance, callback_token, current_focus_epoch,
+          current_focus_revision, secure_input,
+          renderer_callback_output_generation_);
     };
     if (!is_current()) {
       return;
@@ -2708,10 +2742,20 @@ class TipTextServiceImpl
                                     /*focus_revision=*/0,
                                     /*output_generation=*/0);
     }
-    TipEditSession::OnRendererCallbackAsync(
-        this, context.get(), type, static_cast<int32_t>(lparam),
-        renderer_domain.focus_epoch, renderer_domain.focus_revision,
-        expected_provenance.output_generation);
+    if (is_pin_callback) {
+      // The fingerprint fills both message fields; focus/output generations
+      // bind it to one unique candidate in the current snapshot.
+      TipEditSession::OnRendererPinCallbackAsync(
+          this, context.get(), static_cast<uint32_t>(wparam),
+          static_cast<uint32_t>(lparam), renderer_domain.focus_epoch,
+          renderer_domain.focus_revision,
+          expected_provenance.output_generation);
+    } else {
+      TipEditSession::OnRendererCallbackAsync(
+          this, context.get(), type, static_cast<int32_t>(lparam),
+          renderer_domain.focus_epoch, renderer_domain.focus_revision,
+          expected_provenance.output_generation);
+    }
   }
 
   // Represents the status of the thread manager which owns this IME object.

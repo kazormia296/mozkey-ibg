@@ -73,6 +73,21 @@ struct ProperNounSpan {
   // A verified surname+given-name structure, not merely a proper-noun POS.
   // Allows strong full-name evidence despite ambiguous component readings.
   bool verified_personal_full_name = false;
+  // True only for a wholly geographic selected expression. Mixed names keep
+  // the existing protection policy.
+  bool is_geographic_name = false;
+};
+
+// User-dictionary lexical material observed on an N-best node path.
+// Offsets are UTF-8 byte offsets within Candidate::key/value.  This is
+// path evidence, not proof of an explicit user selection or of intent.
+struct UserDictionarySpan {
+  size_t key_offset = 0;
+  size_t value_offset = 0;
+  std::string key;
+  std::string value;
+  uint16_t lid = 0;
+  uint16_t rid = 0;
 };
 
 class Candidate {
@@ -85,6 +100,10 @@ class Candidate {
     DISABLE_INCOGNITO_MODE,     // disables "incognito mode".
     ENABLE_PRESENTATION_MODE,   // enables "presentation mode".
     DISABLE_PRESENTATION_MODE,  // disables "presentation mode".
+    ENABLE_LIVE_CONVERSION,
+    DISABLE_LIVE_CONVERSION,
+    ENABLE_ZENZ_LIVE_CORRECTION,
+    DISABLE_ZENZ_LIVE_CORRECTION,
   };
 
   enum Category {
@@ -182,6 +201,10 @@ class Candidate {
   // Derived from the real dictionary node path, when available.  Derived
   // candidates must clear these if their key/value are rewritten.
   std::vector<ProperNounSpan> proper_noun_spans;
+
+  // Positive evidence from the original N-best path. Empty does not imply
+  // that a candidate synthesized elsewhere has no user-dictionary material.
+  std::vector<UserDictionarySpan> user_dictionary_spans;
   // LINT.ThenChange(//converter/segments_matchers.h)
 
   // The original cost before rescoring. Used for debugging purpose.

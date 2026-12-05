@@ -17,6 +17,7 @@
 #include "protocol/commands.pb.h"
 #include "protocol/renderer_callback_provenance.h"
 #include "protocol/renderer_command.pb.h"
+#include "renderer/pin_callback_token.h"
 #include "renderer/renderer_style_config.h"
 #include "renderer/win32/window_manager.h"
 
@@ -33,10 +34,9 @@ class InProcessRendererSendCommand final
  public:
   bool SendCommand(const commands::SessionCommand& command,
                    commands::Output* output) override {
-    // Mozkey IbG: same transport as RendererServerSendCommand in
-    // renderer/renderer_server.cc. WPARAM carries the renderer callback
-    // provenance token (not the command type, as in upstream), so each
-    // supported command type has its own registered message.
+    // Selection, highlight, and submit carry a provenance token in WPARAM;
+    // pin callbacks use a separate message because their fingerprint fills
+    // both message fields.
     const wchar_t* message_name = nullptr;
     switch (commands::GetRendererCallbackKind(command.type())) {
       case commands::RendererCallbackKind::kSelect:
@@ -47,6 +47,9 @@ class InProcessRendererSendCommand final
         break;
       case commands::RendererCallbackKind::kSubmit:
         message_name = kMessageReceiverSubmitMessageName;
+        break;
+      case commands::RendererCallbackKind::kPin:
+        message_name = renderer::kPinCallbackMessageName;
         break;
       case commands::RendererCallbackKind::kUnsupported:
         return false;
@@ -65,16 +68,28 @@ class InProcessRendererSendCommand final
       return false;
     }
 
+    WPARAM wparam = static_cast<WPARAM>(
+        static_cast<UINT_PTR>(command.renderer_callback_token()));
+    LPARAM lparam = static_cast<LPARAM>(command.id());
+    if (commands::GetRendererCallbackKind(command.type()) ==
+        commands::RendererCallbackKind::kPin) {
+      if (!command.has_id() || !command.has_text() || command.text().empty() ||
+          !command.has_pin_reading() || command.pin_reading().empty()) {
+        return false;
+      }
+      const renderer::PinCallbackMessage packed = renderer::PackPinCallback(
+          static_cast<uint32_t>(command.type()), command.id(),
+          command.pin_reading(), command.text());
+      wparam = static_cast<WPARAM>(packed.wparam);
+      lparam = static_cast<LPARAM>(packed.lparam);
+    }
+
     const UINT mozc_message = ::RegisterWindowMessageW(message_name);
     if (mozc_message == 0) {
       return false;
     }
 
-    return ::PostMessageW(
-               target, mozc_message,
-               static_cast<WPARAM>(
-                   static_cast<UINT_PTR>(command.renderer_callback_token())),
-               static_cast<LPARAM>(command.id())) != FALSE;
+    return ::PostMessageW(target, mozc_message, wparam, lparam) != FALSE;
   }
 
   void set_receiver_handle(uint32_t receiver_handle) {

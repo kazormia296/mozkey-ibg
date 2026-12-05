@@ -40,19 +40,26 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/flags/flag.h"
 #include "absl/log/log.h"
 #include "absl/random/random.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "base/clock.h"
+#include "base/port.h"
 #include "base/stopwatch.h"
 #include "base/version.h"
 #include "base/vlog.h"
+#include "base/util.h"
 #include "composer/table.h"
 #include "config/character_form_manager.h"
 #include "config/config_handler.h"
+#include "engine/engine.h"
 #include "engine/engine_interface.h"
 #include "protocol/commands.pb.h"
+#include "protocol/dictionary_cost_limits.h"
 #include "protocol/config.pb.h"
 #include "protocol/engine_builder.pb.h"
 #include "protocol/user_dictionary_storage.pb.h"
@@ -123,6 +130,44 @@ bool IsApplicationAlive(const session::Session* session) {
 #endif  // MOZC_DISABLE_SESSION_WATCHDOG
   return true;
 }
+
+// The dedicated socket accepts only the two explicitly populated fields in
+// DictionaryCostLookupRequest, enclosed in a dictionary-cost Input. Rebuild
+// the allowlisted message rather than forwarding any client-supplied fields.
+bool ParseDictionaryCostRequest(absl::string_view serialized,
+                                commands::Command* command) {
+  constexpr size_t kMaxRequestBytes = 4096;
+  if (serialized.empty() || serialized.size() > kMaxRequestBytes) {
+    return false;
+  }
+  commands::Input input;
+  if (!input.ParsePartialFromArray(serialized.data(),
+                                   static_cast<int>(serialized.size())) ||
+      !input.IsInitialized() ||
+      input.type() != commands::Input::LOOKUP_DICTIONARY_COST_ENTRIES ||
+      !input.has_dictionary_cost_lookup_request()) {
+    return false;
+  }
+  const auto& request = input.dictionary_cost_lookup_request();
+  if (!request.has_reading() || !request.has_max_entries_per_source() ||
+      request.reading().empty() ||
+      request.reading().size() > commands::kDictionaryCostMaxReadingBytes ||
+      request.reading().find('\0') != std::string::npos ||
+      !Util::IsValidUtf8(request.reading()) ||
+      request.max_entries_per_source() == 0 ||
+      request.max_entries_per_source() >
+          commands::kDictionaryCostMaxEntriesPerSource) {
+    return false;
+  }
+  auto* allowed = command->mutable_input();
+  allowed->set_type(commands::Input::LOOKUP_DICTIONARY_COST_ENTRIES);
+  auto* allowed_request = allowed->mutable_dictionary_cost_lookup_request();
+  allowed_request->set_reading(request.reading());
+  allowed_request->set_max_entries_per_source(request.max_entries_per_source());
+  // Compare parsed messages, not the original wire field ordering. Unknown
+  // fields and all other populated fields must not cross this boundary.
+  return input.SerializeAsString() == allowed->SerializeAsString();
+}
 }  // namespace
 
 SessionHandler::SessionHandler(std::unique_ptr<EngineInterface> engine)
@@ -136,6 +181,10 @@ SessionHandler::SessionHandler(std::unique_ptr<EngineInterface> engine)
   request_ = std::make_shared<commands::Request>();
   config_ = config::ConfigHandler::GetSharedConfig();
   key_map_manager_ = std::make_shared<keymap::KeyMapManager>(*config_);
+  // Match upstream policy: desktop reload paths are denied by default.
+  if constexpr (port::IsAndroid() || port::IsIos()) {
+    SetAllowedEngineReloadPaths({kAllowAllEngineReloadPaths});
+  }
 
   if (absl::GetFlag(FLAGS_restricted)) {
     MOZC_VLOG(1) << "Server starts with restricted mode";
@@ -174,18 +223,30 @@ void SessionHandler::StartWatchDog() {
 #endif  // MOZC_DISABLE_SESSION_WATCHDOG
 }
 
+void SessionHandler::SetAllowedEngineReloadPaths(
+    absl::Span<const absl::string_view> paths) {
+  allowed_engine_reload_paths_.clear();
+  for (const absl::string_view path : paths) {
+    allowed_engine_reload_paths_.emplace(path);
+  }
+}
+
 void SessionHandler::UpdateSessions(
-    std::unique_ptr<const commands::Request> request) {
+    std::unique_ptr<const commands::Request> request, bool force) {
   std::shared_ptr<const config::Config> current_config =
       config::ConfigHandler::GetSharedConfig();
 
   const bool is_config_updated = current_config != config_;
+  if (!is_config_updated && !request && !force) {
+    return;
+  }
   const bool is_key_manager_updated =
       is_config_updated &&
       !keymap::KeyMapManager::IsSameKeyMapManagerApplicable(*config_,
                                                             *current_config);
 
   if (is_config_updated) {
+    engine_->ApplyConfig(*config_, *current_config);
     config_ = current_config;
   }
 
@@ -233,14 +294,14 @@ bool SessionHandler::Shutdown(commands::Command* command) {
 
 bool SessionHandler::Reload(commands::Command* command) {
   MOZC_VLOG(1) << "Reloading server";
-  UpdateSessions();
+  UpdateSessions(nullptr, /*force=*/true);
   engine_->Reload();
   return true;
 }
 
 bool SessionHandler::ReloadAndWait(commands::Command* command) {
   MOZC_VLOG(1) << "Reloading server and wait for reloader";
-  UpdateSessions();
+  UpdateSessions(nullptr, /*force=*/true);
   engine_->ReloadAndWait();
   return true;
 }
@@ -274,13 +335,59 @@ bool SessionHandler::AddUserHistory(commands::Command* command) {
                                  user_history_data.value());
 }
 
+bool SessionHandler::LookupDictionaryCostEntries(
+    commands::Command* command) const {
+  if (!command->input().has_dictionary_cost_lookup_request()) {
+    return false;
+  }
+  const auto& request = command->input().dictionary_cost_lookup_request();
+  // Bound IPC data and avoid expensive unbounded dictionary traversals.
+  if (request.reading().empty() ||
+      request.reading().size() > commands::kDictionaryCostMaxReadingBytes ||
+      !Util::IsValidUtf8(request.reading()) ||
+      request.max_entries_per_source() == 0) {
+    return false;
+  }
+  // The administrative query is deliberately not part of EngineInterface's
+  // vtable.  Alternative engines decline the optional operation.
+  const auto* concrete_engine = dynamic_cast<const Engine*>(engine_.get());
+  if (concrete_engine == nullptr) {
+    return false;
+  }
+  const uint32_t max_entries = std::min(
+      request.max_entries_per_source(),
+      commands::kDictionaryCostMaxEntriesPerSource);
+  return concrete_engine->LookupDictionaryCostEntries(
+      request.reading(), max_entries,
+      command->mutable_output()->mutable_dictionary_cost_lookup_result());
+}
+
+bool SessionHandler::ProcessDictionaryCostRequest(
+    absl::string_view request, std::string* response) const {
+  if (response == nullptr) {
+    return false;
+  }
+  commands::Command command;
+  if (is_available_ && ParseDictionaryCostRequest(request, &command) &&
+      LookupDictionaryCostEntries(&command) &&
+      command.output().has_dictionary_cost_lookup_result() &&
+      command.output().dictionary_cost_lookup_result().ByteSizeLong() <=
+          commands::kDictionaryCostMaxResponseBytes) {
+    command.mutable_output()->set_error_code(commands::Output::SESSION_SUCCESS);
+  } else {
+    // An unsuccessful query never exposes partial results or unrelated state.
+    command.mutable_output()->Clear();
+    command.mutable_output()->set_error_code(commands::Output::SESSION_FAILURE);
+  }
+  return command.output().SerializeToString(response);
+}
+
 bool SessionHandler::GetConfig(commands::Command* command) {
   MOZC_VLOG(1) << "Getting config";
-  *command->mutable_output()->mutable_config() =
-      config::ConfigHandler::GetCopiedConfig();
-  // Ensure the on-memory config is same as the locally stored one
-  // because the local data could be changed by sync.
+  // The config may have changed through another local path. Synchronize only
+  // when necessary and return the same snapshot that sessions observe.
   UpdateSessions();
+  *command->mutable_output()->mutable_config() = *config_;
   return true;
 }
 
@@ -295,6 +402,33 @@ bool SessionHandler::SetConfig(commands::Command* command) {
   MaybeUpdateConfig(command);
 
   return true;
+}
+
+bool SessionHandler::CompareAndSetConfig(commands::Command* command) {
+  if (!command->input().has_config() ||
+      !command->input().has_expected_config()) {
+    return false;
+  }
+  using UpdateResult = config::ConfigHandler::UpdateResult;
+  config::Config committed;
+  const UpdateResult result = config::ConfigHandler::CompareAndSetConfig(
+      command->input().expected_config(), command->input().config(),
+      &committed);
+  auto* output = command->mutable_output();
+  switch (result) {
+    case UpdateResult::kSuccess:
+      *output->mutable_config() = std::move(committed);
+      output->set_config_update_result(commands::Output::CONFIG_UPDATE_SUCCESS);
+      UpdateSessions();
+      return true;
+    case UpdateResult::kConflict:
+      output->set_config_update_result(commands::Output::CONFIG_UPDATE_CONFLICT);
+      return true;
+    case UpdateResult::kFailure:
+      output->set_config_update_result(commands::Output::CONFIG_UPDATE_FAILED);
+      return true;
+  }
+  return false;
 }
 
 bool SessionHandler::SetRequest(commands::Command* command) {
@@ -356,6 +490,9 @@ bool SessionHandler::EvalCommand(commands::Command* command) {
     case commands::Input::SET_CONFIG:
       eval_succeeded = SetConfig(command);
       break;
+    case commands::Input::COMPARE_AND_SET_CONFIG:
+      eval_succeeded = CompareAndSetConfig(command);
+      break;
     case commands::Input::SET_REQUEST:
       eval_succeeded = SetRequest(command);
       break;
@@ -389,6 +526,9 @@ bool SessionHandler::EvalCommand(commands::Command* command) {
     case commands::Input::GET_SERVER_VERSION:
       eval_succeeded = GetServerVersion(command);
       break;
+    case commands::Input::LOOKUP_DICTIONARY_COST_ENTRIES:
+      eval_succeeded = LookupDictionaryCostEntries(command);
+      break;
     default:
       eval_succeeded = false;
   }
@@ -420,8 +560,16 @@ void SessionHandler::MaybeUpdateConfig(commands::Command* command) {
     return;
   }
 
-  config::ConfigHandler::SetConfig(command->output().config());
-  Reload(command);
+  const bool persisted =
+      config::ConfigHandler::SetConfig(command->output().config());
+  // Setting config is not a request to reload mutable dictionary/history data.
+  UpdateSessions();
+  auto* output = command->mutable_output();
+  *output->mutable_config() = *config_;
+  output->set_config_update_result(
+      persisted ? commands::Output::CONFIG_UPDATE_SUCCESS
+                : commands::Output::CONFIG_UPDATE_FAILED);
+  // A persistence failure is not a session failure; the key is not replayed.
 }
 
 bool SessionHandler::SendKey(commands::Command* command) {
@@ -563,10 +711,9 @@ bool SessionHandler::CreateSession(commands::Command* command) {
   command->mutable_output()->set_id(new_id);
 
   // The created session has not been fully initialized yet.
-  // SetConfig() will complete the initialization by setting information
-  // (e.g., config, request, keymap, ...) to all the sessions,
-  // including the newly created one.
-  UpdateSessions();
+  // Even with unchanged config and request, the new session needs all of its
+  // settings, keymap and table to be initialized.
+  UpdateSessions(nullptr, /*force=*/true);
 
   // session is not empty.
   last_session_empty_time_ = absl::InfinitePast();
@@ -683,12 +830,22 @@ bool SessionHandler::ImportUserDictionary(commands::Command* command) {
   return true;
 }
 
+bool SessionHandler::IsEngineReloadPathAllowed(absl::string_view path) const {
+  return allowed_engine_reload_paths_.contains(kAllowAllEngineReloadPaths) ||
+         allowed_engine_reload_paths_.contains(path);
+}
+
 bool SessionHandler::SendEngineReloadRequest(commands::Command* command) {
   if (!command->input().has_engine_reload_request()) {
     return false;
   }
-  if (!engine_->SendEngineReloadRequest(
-          command->input().engine_reload_request())) {
+  const EngineReloadRequest& request = command->input().engine_reload_request();
+  if (!IsEngineReloadPathAllowed(request.file_path())) {
+    DLOG(WARNING) << "SEND_ENGINE_RELOAD_REQUEST is rejected for path: "
+                  << request.file_path();
+    return NoOperation(command);
+  }
+  if (!engine_->SendEngineReloadRequest(request)) {
     return false;
   }
   command->mutable_output()->mutable_engine_reload_response()->set_status(
@@ -702,8 +859,13 @@ bool SessionHandler::ReloadSupplementalModel(commands::Command* command) {
   if (!command->input().has_engine_reload_request()) {
     return false;
   }
-  if (!engine_->SendSupplementalModelReloadRequest(
-          command->input().engine_reload_request())) {
+  const EngineReloadRequest& request = command->input().engine_reload_request();
+  if (!IsEngineReloadPathAllowed(request.file_path())) {
+    DLOG(WARNING) << "RELOAD_SUPPLEMENTAL_MODEL is rejected for path: "
+                  << request.file_path();
+    return NoOperation(command);
+  }
+  if (!engine_->SendSupplementalModelReloadRequest(request)) {
     return false;
   }
   command->mutable_output()->mutable_engine_reload_response()->set_status(

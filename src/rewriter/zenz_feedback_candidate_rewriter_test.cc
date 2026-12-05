@@ -1,8 +1,11 @@
 #include "rewriter/zenz_feedback_candidate_rewriter.h"
 
+#include <cstdint>
 #include <string>
 #include <utility>
 
+#include "base/file/temp_dir.h"
+#include "base/system_util.h"
 #include "converter/attribute.h"
 #include "converter/candidate.h"
 #include "converter/segments.h"
@@ -10,93 +13,34 @@
 #include "request/conversion_request.h"
 #include "session/zenz_feedback_store.h"
 #include "testing/gunit.h"
-
-#if defined(_WIN32)
-#include <windows.h>
-#endif
+#include "testing/mozctest.h"
 
 namespace mozc {
 namespace {
 #if defined(_WIN32)
 
-std::wstring JoinPath(const std::wstring& lhs, const std::wstring& rhs) {
-  if (lhs.empty()) {
-    return rhs;
-  }
-  if (lhs.back() == L'\\') {
-    return lhs + rhs;
-  }
-  return lhs + L"\\" + rhs;
-}
-
-bool EnsureDirectory(const std::wstring& path) {
-  if (::CreateDirectoryW(path.c_str(), nullptr)) {
-    return true;
-  }
-  return ::GetLastError() == ERROR_ALREADY_EXISTS;
-}
-
+// Redirect the same profile API that ZenzFeedbackStore uses. Each test owns a
+// unique directory; restore the previous profile before deleting that directory.
 class ScopedUserProfileForZenzFeedbackCandidateRewriterTest {
  public:
-  ScopedUserProfileForZenzFeedbackCandidateRewriterTest() {
-    wchar_t old_profile[32767] = {};
-    const DWORD old_len =
-        ::GetEnvironmentVariableW(L"USERPROFILE", old_profile, 32767);
-    if (old_len > 0 && old_len < 32767) {
-      has_old_profile_ = true;
-      old_profile_.assign(old_profile, old_len);
-    }
-
-    wchar_t temp_path[MAX_PATH] = {};
-    const DWORD temp_len = ::GetTempPathW(MAX_PATH, temp_path);
-    if (temp_len == 0 || temp_len >= MAX_PATH) {
-      return;
-    }
-
-    profile_dir_ =
-        std::wstring(temp_path, temp_len) +
-        L"mozc_zenz_feedback_candidate_rewriter_test_" +
-        std::to_wstring(::GetCurrentProcessId()) + L"_" +
-        std::to_wstring(static_cast<unsigned long long>(::GetTickCount64()));
-
-    const std::wstring app_data_dir = JoinPath(profile_dir_, L"AppData");
-    const std::wstring local_low_dir = JoinPath(app_data_dir, L"LocalLow");
-
-    if (!EnsureDirectory(profile_dir_) ||
-        !EnsureDirectory(app_data_dir) ||
-        !EnsureDirectory(local_low_dir)) {
-      return;
-    }
-
-    ok_ = ::SetEnvironmentVariableW(L"USERPROFILE", profile_dir_.c_str());
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest()
+      : previous_(SystemUtil::GetUserProfileDirectory()),
+        profile_dir_(testing::MakeTempDirectoryOrDie()) {
+    SystemUtil::SetUserProfileDirectory(profile_dir_.path());
   }
 
   ~ScopedUserProfileForZenzFeedbackCandidateRewriterTest() {
-    if (has_old_profile_) {
-      ::SetEnvironmentVariableW(L"USERPROFILE", old_profile_.c_str());
-    } else {
-      ::SetEnvironmentVariableW(L"USERPROFILE", nullptr);
-    }
-
-    const std::wstring app_data_dir = JoinPath(profile_dir_, L"AppData");
-    const std::wstring local_low_dir = JoinPath(app_data_dir, L"LocalLow");
-    const std::wstring mozc_dir = JoinPath(local_low_dir, L"MozkeyIbG");
-    const std::wstring feedback_path = JoinPath(mozc_dir, L"zenz_feedback.tsv");
-
-    ::DeleteFileW(feedback_path.c_str());
-    ::RemoveDirectoryW(mozc_dir.c_str());
-    ::RemoveDirectoryW(local_low_dir.c_str());
-    ::RemoveDirectoryW(app_data_dir.c_str());
-    ::RemoveDirectoryW(profile_dir_.c_str());
+    SystemUtil::SetUserProfileDirectory(previous_);
   }
 
-  bool ok() const { return ok_; }
+  bool ok() const {
+    return !profile_dir_.path().empty() &&
+           SystemUtil::GetUserProfileDirectory() == profile_dir_.path();
+  }
 
  private:
-  bool ok_ = false;
-  bool has_old_profile_ = false;
-  std::wstring old_profile_;
-  std::wstring profile_dir_;
+  const std::string previous_;
+  const TempDirectory profile_dir_;
 };
 
 void AddSegment(absl::string_view key,
@@ -171,14 +115,13 @@ TEST(ZenzFeedbackCandidateRewriterTest,
 }
 
 TEST(ZenzFeedbackCandidateRewriterTest,
-     DoesNotRewriteMultiSegmentConversionEvenWhenFullKeyHasAcceptedFeedback) {
+     ReusesSingleChangedSegmentWithoutCollapsingNativeBoundaries) {
   ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
   ASSERT_TRUE(profile.ok());
 
   session::ZenzFeedbackStore store;
-  // Feedback learned for the full key must not collapse Mozc's phrase
-  // boundaries.  Phrase boundaries are owned by the converter, not by this
-  // feedback rewriter.
+  // Full-key feedback may only change one segment candidate, never
+  // collapse the converter-owned phrase boundaries.
   store.RecordAccepted("かれはてんてきです", "japanese_only", "彼は天敵です");
 
   Segments segments;
@@ -193,13 +136,19 @@ TEST(ZenzFeedbackCandidateRewriterTest,
 
   ZenzFeedbackCandidateRewriter rewriter;
   EXPECT_EQ(rewriter.capability(request), RewriterInterface::CONVERSION);
-  EXPECT_FALSE(rewriter.Rewrite(request, &segments));
+  EXPECT_TRUE(rewriter.Rewrite(request, &segments));
 
   ASSERT_EQ(segments.conversion_segments_size(), 2);
   EXPECT_EQ(segments.conversion_segment(0).key(), "かれは");
+  EXPECT_EQ(segments.conversion_segment(0).candidates_size(), 1);
   EXPECT_EQ(segments.conversion_segment(0).candidate(0).value, "彼は");
-  EXPECT_EQ(segments.conversion_segment(1).key(), "てんてきです");
-  EXPECT_EQ(segments.conversion_segment(1).candidate(0).value, "点滴です");
+  const Segment& changed = segments.conversion_segment(1);
+  EXPECT_EQ(changed.key(), "てんてきです");
+  ASSERT_EQ(changed.candidates_size(), 2);
+  EXPECT_EQ(changed.candidate(0).value, "点滴です");
+  EXPECT_EQ(changed.candidate(1).key, "てんてきです");
+  EXPECT_EQ(changed.candidate(1).value, "天敵です");
+  EXPECT_TRUE(changed.candidate(1).attributes & converter::Attribute::RERANKED);
 }
 
 TEST(ZenzFeedbackCandidateRewriterTest,
@@ -266,6 +215,37 @@ TEST(ZenzFeedbackCandidateRewriterTest,
               converter::Attribute::USER_SEGMENT_HISTORY_REWRITER);
   EXPECT_FALSE(segment.candidate(1).attributes &
                converter::Attribute::BEST_CANDIDATE);
+}
+
+TEST(ZenzFeedbackCandidateRewriterTest,
+     SyntheticCandidateDoesNotInheritUserDictionaryNodePath) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  session::ZenzFeedbackStore store;
+  store.RecordAccepted("かれはてんてきです", "japanese_only", "彼は天敵です");
+
+  Segments segments;
+  AddSegment("かれはてんてきです", "彼は点滴です", &segments);
+  converter::Candidate* base =
+      segments.mutable_conversion_segment(0)->mutable_candidate(0);
+  base->attributes |= converter::Attribute::USER_DICTIONARY;
+  // The unchanged prefix still matches both offsets in the synthetic value.
+  // Surface matching alone cannot establish a dictionary node path.
+  base->user_dictionary_spans.push_back({0, 0, "かれ", "彼", 10, 11});
+
+  const ConversionRequest request = CreateZenzFeedbackConversionRequest();
+  ZenzFeedbackCandidateRewriter rewriter;
+  ASSERT_TRUE(rewriter.Rewrite(request, &segments));
+
+  const Segment& segment = segments.conversion_segment(0);
+  ASSERT_EQ(segment.candidates_size(), 2);
+  EXPECT_EQ(segment.candidate(0).value, "彼は点滴です");
+  ASSERT_EQ(segment.candidate(0).user_dictionary_spans.size(), 1u);
+  EXPECT_EQ(segment.candidate(0).user_dictionary_spans[0].value, "彼");
+  EXPECT_EQ(segment.candidate(1).value, "彼は天敵です");
+  EXPECT_TRUE(segment.candidate(1).user_dictionary_spans.empty())
+      << "synthetic candidate must not inherit lattice provenance";
 }
 
 TEST(ZenzFeedbackCandidateRewriterTest,
@@ -343,6 +323,10 @@ TEST(ZenzFeedbackCandidateRewriterTest,
   existing->content_value = "彼は天敵です";
   existing->cost = 1600;
   existing->wcost = 1600;
+  existing->attributes |= converter::Attribute::USER_DICTIONARY;
+  existing->user_dictionary_spans.push_back(
+      {std::string("かれは").size(), std::string("彼は").size(),
+       "てんてき", "天敵", 10, 11});
 
   const ConversionRequest request = CreateZenzFeedbackConversionRequest();
 
@@ -355,6 +339,14 @@ TEST(ZenzFeedbackCandidateRewriterTest,
               converter::Attribute::BEST_CANDIDATE);
   EXPECT_EQ(segment->candidate(1).value, "彼は天敵です");
   EXPECT_EQ(segment->candidate(1).cost, 1100);
+  ASSERT_EQ(segment->candidate(1).user_dictionary_spans.size(), 1u);
+  const auto& span = segment->candidate(1).user_dictionary_spans[0];
+  EXPECT_EQ(span.key_offset, std::string("かれは").size());
+  EXPECT_EQ(span.value_offset, std::string("彼は").size());
+  EXPECT_EQ(span.key, "てんてき");
+  EXPECT_EQ(span.value, "天敵");
+  EXPECT_EQ(span.lid, 10);
+  EXPECT_EQ(span.rid, 11);
   EXPECT_TRUE(segment->candidate(1).attributes & converter::Attribute::RERANKED);
   EXPECT_TRUE(segment->candidate(1).attributes &
               converter::Attribute::USER_SEGMENT_HISTORY_REWRITER);
@@ -918,10 +910,491 @@ TEST(ZenzFeedbackCandidateRewriterTest,
   EXPECT_TRUE(found_emoji);
 }
 
+// Phase 2 experiment: feedback for a complete reading can be projected onto
+// precisely one native segment without changing the surrounding boundaries.
+TEST(ZenzFeedbackCandidateRewriterTest,
+     ReusesKanaOrthographyWithinActualThreeMozcSegments) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  session::ZenzFeedbackStore store;
+  const std::string reading = "もうすこしわかりやすくおしえてください";
+  const std::string accepted = "もう少しわかりやすく教えてください";
+  ASSERT_TRUE(store.RecordAccepted(reading, "japanese_only", accepted));
+
+  // Matches the native Mozc segment structure observed on the user's PC:
+  // もう少しわかり易く | 教えて | ください
+  // The correction changes the surface of segment 0, not the boundaries.
+  Segments segments;
+  AddSegment("もうすこしわかりやすく", "もう少しわかり易く", &segments);
+  AddSegment("おしえて", "教えて", &segments);
+  AddSegment("ください", "ください", &segments);
+
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request =
+      CreateZenzFeedbackConversionRequest(true, reading);
+  ASSERT_TRUE(rewriter.Rewrite(request, &segments));
+  ASSERT_EQ(segments.conversion_segments_size(), 3);
+  const Segment& changed = segments.conversion_segment(0);
+  EXPECT_EQ(changed.key(), "もうすこしわかりやすく");
+  ASSERT_EQ(changed.candidates_size(), 2);
+  EXPECT_EQ(changed.candidate(0).value, "もう少しわかり易く");
+  EXPECT_EQ(changed.candidate(1).key, "もうすこしわかりやすく");
+  EXPECT_EQ(changed.candidate(1).value, "もう少しわかりやすく");
+  EXPECT_TRUE(changed.candidate(1).attributes & converter::Attribute::RERANKED);
+  EXPECT_EQ(segments.conversion_segment(1).key(), "おしえて");
+  EXPECT_EQ(segments.conversion_segment(1).candidate(0).value, "教えて");
+  EXPECT_EQ(segments.conversion_segment(2).key(), "ください");
+  EXPECT_EQ(segments.conversion_segment(2).candidate(0).value, "ください");
+}
+
+TEST(ZenzFeedbackCandidateRewriterTest,
+     DoesNotProjectFeedbackChangingTwoNativeSegments) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted("かれはてんてきです", "japanese_only",
+                                   "彼が天敵です"));
+
+  Segments segments;
+  AddSegment("かれは", "彼は", &segments);
+  AddSegment("てんてきです", "点滴です", &segments);
+
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request = CreateZenzFeedbackConversionRequest();
+  EXPECT_FALSE(rewriter.Rewrite(request, &segments));
+  ASSERT_EQ(segments.conversion_segments_size(), 2);
+  EXPECT_EQ(segments.conversion_segment(0).candidates_size(), 1);
+  EXPECT_EQ(segments.conversion_segment(1).candidates_size(), 1);
+}
+
+TEST(ZenzFeedbackCandidateRewriterTest,
+     ReusesExistingLocalCandidateWithoutDuplicatingIt) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted("かれはてんてきです", "japanese_only",
+                                   "彼は天敵です"));
+
+  Segments segments;
+  AddSegment("かれは", "彼は", &segments);
+  AddSegment("てんてきです", "点滴です", &segments);
+  Segment* second = segments.mutable_conversion_segment(1);
+  converter::Candidate* existing = second->add_candidate();
+  *existing = second->candidate(0);
+  existing->value = "天敵です";
+  existing->content_value = "天敵です";
+  existing->cost = 1600;
+  existing->wcost = 1600;
+
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request = CreateZenzFeedbackConversionRequest();
+  EXPECT_TRUE(rewriter.Rewrite(request, &segments));
+  EXPECT_EQ(segments.conversion_segments_size(), 2);
+  EXPECT_EQ(segments.conversion_segment(1).candidates_size(), 2);
+  EXPECT_EQ(segments.conversion_segment(1).candidate(1).value, "天敵です");
+  EXPECT_TRUE(segments.conversion_segment(1).candidate(1).attributes &
+              converter::Attribute::RERANKED);
+}
+
+TEST(ZenzFeedbackCandidateRewriterTest,
+     DoesNotProjectWhenRequestReadingDiffersFromSegmentKeys) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted("かれはてんてきです", "japanese_only",
+                                   "彼は天敵です"));
+  Segments segments;
+  AddSegment("かれは", "彼は", &segments);
+  AddSegment("てんてき", "点滴", &segments);
+
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request = CreateZenzFeedbackConversionRequest();
+  EXPECT_FALSE(rewriter.Rewrite(request, &segments));
+  EXPECT_EQ(segments.conversion_segment(1).candidates_size(), 1);
+}
+
+TEST(ZenzFeedbackCandidateRewriterTest,
+     DoesNotProjectIntoNativeNoModificationCandidate) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted("かれはてんてきです", "japanese_only",
+                                   "彼は天敵です"));
+  Segments segments;
+  AddSegment("かれは", "彼は", &segments);
+  AddSegment("てんてきです", "点滴です", &segments);
+  segments.mutable_conversion_segment(1)->mutable_candidate(0)->attributes |=
+      converter::Attribute::NO_MODIFICATION;
+
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request = CreateZenzFeedbackConversionRequest();
+  EXPECT_FALSE(rewriter.Rewrite(request, &segments));
+  EXPECT_EQ(segments.conversion_segment(1).candidates_size(), 1);
+}
+
+// In a multi-segment projection, a protected non-top candidate must not be
+// rescored or moved, even when its surface matches the accepted Zenz value.
+TEST(ZenzFeedbackCandidateRewriterTest,
+     DoesNotModifyProtectedLowerRankedLocalCandidate) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted("かれはてんてきです", "japanese_only",
+                                   "彼は天敵です"));
+  const ConversionRequest request = CreateZenzFeedbackConversionRequest();
+  ZenzFeedbackCandidateRewriter rewriter;
+
+  const uint32_t protected_flags[] = {
+      converter::Attribute::NO_MODIFICATION,
+      converter::Attribute::DISABLE_RESCORING,
+      converter::Attribute::PARTIALLY_KEY_CONSUMED,
+      converter::Attribute::NO_HISTORY_LEARNING,
+      converter::Attribute::USER_DICTIONARY,
+  };
+  for (const uint32_t flag : protected_flags) {
+    Segments segments;
+    AddSegment("かれは", "彼は", &segments);
+    AddSegment("てんてきです", "点滴です", &segments);
+    Segment* second = segments.mutable_conversion_segment(1);
+    converter::Candidate* existing = second->add_candidate();
+    *existing = second->candidate(0);
+    existing->value = "天敵です";
+    existing->content_value = "天敵です";
+    existing->attributes = flag;
+    existing->cost = 1600;
+    existing->wcost = 1600;
+
+    EXPECT_FALSE(rewriter.Rewrite(request, &segments)) << "flag=" << flag;
+    ASSERT_EQ(segments.conversion_segments_size(), 2);
+    ASSERT_EQ(segments.conversion_segment(1).candidates_size(), 2);
+    EXPECT_EQ(segments.conversion_segment(1).candidate(0).value, "点滴です");
+    const converter::Candidate& protected_candidate =
+        segments.conversion_segment(1).candidate(1);
+    EXPECT_EQ(protected_candidate.value, "天敵です");
+    EXPECT_EQ(protected_candidate.attributes, flag);
+    EXPECT_EQ(protected_candidate.cost, 1600);
+    EXPECT_EQ(protected_candidate.wcost, 1600);
+  }
+}
+
+TEST(ZenzFeedbackCandidateRewriterTest,
+     DoesNotProjectHardRejectedMultiSegmentFeedback) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted("かれはてんてきです", "japanese_only",
+                                   "彼は天敵です"));
+  store.RecordRejected("かれはてんてきです", "japanese_only",
+                       "彼は天敵です", "hard_reject");
+  Segments segments;
+  AddSegment("かれは", "彼は", &segments);
+  AddSegment("てんてきです", "点滴です", &segments);
+
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request = CreateZenzFeedbackConversionRequest();
+  EXPECT_FALSE(rewriter.Rewrite(request, &segments));
+  EXPECT_EQ(segments.conversion_segment(1).candidates_size(), 1);
+}
+
+
+// Phase 3: a single full-reading observation can safely project onto more
+// than one converter-owned segment without changing their native boundaries.
+TEST(ZenzFeedbackCandidateRewriterTest,
+     ReusesTwoNonAdjacentOrthographyChangesInThreeNativeSegments) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  const std::string reading = "もうすこしわかりやすくおしえてください";
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted(reading, "japanese_only",
+                                   "もう少しわかりやすく教えてください"));
+
+  Segments segments;
+  AddSegment("もうすこしわかりやすく", "もう少しわかり易く", &segments);
+  AddSegment("おしえて", "教えて", &segments);
+  AddSegment("ください", "下さい", &segments);
+
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request =
+      CreateZenzFeedbackConversionRequest(true, reading);
+  ASSERT_TRUE(rewriter.Rewrite(request, &segments));
+  ASSERT_EQ(segments.conversion_segments_size(), 3);
+
+  const Segment& first = segments.conversion_segment(0);
+  EXPECT_EQ(first.key(), "もうすこしわかりやすく");
+  ASSERT_EQ(first.candidates_size(), 2);
+  EXPECT_EQ(first.candidate(0).value, "もう少しわかり易く");
+  EXPECT_EQ(first.candidate(1).key, "もうすこしわかりやすく");
+  EXPECT_EQ(first.candidate(1).value, "もう少しわかりやすく");
+  EXPECT_TRUE(first.candidate(1).attributes & converter::Attribute::RERANKED);
+
+  const Segment& middle = segments.conversion_segment(1);
+  EXPECT_EQ(middle.key(), "おしえて");
+  ASSERT_EQ(middle.candidates_size(), 1);
+  EXPECT_EQ(middle.candidate(0).value, "教えて");
+
+  const Segment& last = segments.conversion_segment(2);
+  EXPECT_EQ(last.key(), "ください");
+  ASSERT_EQ(last.candidates_size(), 2);
+  EXPECT_EQ(last.candidate(0).value, "下さい");
+  EXPECT_EQ(last.candidate(1).key, "ください");
+  EXPECT_EQ(last.candidate(1).value, "ください");
+  EXPECT_TRUE(last.candidate(1).attributes & converter::Attribute::RERANKED);
+}
+
+TEST(ZenzFeedbackCandidateRewriterTest,
+     ReusesExistingLocalCandidateAndAddsOtherChangedSegment) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  const std::string reading = "もうすこしわかりやすくおしえてください";
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted(reading, "japanese_only",
+                                   "もう少しわかりやすく教えてください"));
+  Segments segments;
+  AddSegment("もうすこしわかりやすく", "もう少しわかり易く", &segments);
+  AddSegment("おしえて", "教えて", &segments);
+  AddSegment("ください", "下さい", &segments);
+
+  Segment* last = segments.mutable_conversion_segment(2);
+  converter::Candidate* existing = last->add_candidate();
+  *existing = last->candidate(0);
+  existing->value = "ください";
+  existing->content_value = "ください";
+  existing->cost = 1600;
+  existing->wcost = 1600;
+
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request =
+      CreateZenzFeedbackConversionRequest(true, reading);
+  ASSERT_TRUE(rewriter.Rewrite(request, &segments));
+  EXPECT_EQ(segments.conversion_segment(0).candidates_size(), 2);
+  EXPECT_EQ(segments.conversion_segment(1).candidates_size(), 1);
+  EXPECT_EQ(segments.conversion_segment(2).candidates_size(), 2);
+  EXPECT_EQ(segments.conversion_segment(2).candidate(1).value, "ください");
+  EXPECT_TRUE(segments.conversion_segment(2).candidate(1).attributes &
+              converter::Attribute::RERANKED);
+  EXPECT_LT(segments.conversion_segment(2).candidate(1).cost, 1600);
+}
+
+TEST(ZenzFeedbackCandidateRewriterTest,
+     ProtectedSecondChangeRejectsWholeProjectionWithoutPartialMutation) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  const std::string reading = "もうすこしわかりやすくおしえてください";
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted(reading, "japanese_only",
+                                   "もう少しわかりやすく教えてください"));
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request =
+      CreateZenzFeedbackConversionRequest(true, reading);
+
+  const uint32_t protected_flags[] = {
+      converter::Attribute::NO_MODIFICATION,
+      converter::Attribute::DISABLE_RESCORING,
+      converter::Attribute::NO_HISTORY_LEARNING,
+      converter::Attribute::PARTIALLY_KEY_CONSUMED,
+      converter::Attribute::USER_DICTIONARY,
+  };
+  for (uint32_t flag : protected_flags) {
+    Segments segments;
+    AddSegment("もうすこしわかりやすく", "もう少しわかり易く", &segments);
+    AddSegment("おしえて", "教えて", &segments);
+    AddSegment("ください", "下さい", &segments);
+
+    Segment* last = segments.mutable_conversion_segment(2);
+    converter::Candidate* protected_candidate = last->add_candidate();
+    *protected_candidate = last->candidate(0);
+    protected_candidate->value = "ください";
+    protected_candidate->content_value = "ください";
+    protected_candidate->cost = 1600;
+    protected_candidate->wcost = 1600;
+    protected_candidate->attributes = flag;
+
+    EXPECT_FALSE(rewriter.Rewrite(request, &segments)) << "flag=" << flag;
+    EXPECT_EQ(segments.conversion_segment(0).candidates_size(), 1);
+    EXPECT_EQ(segments.conversion_segment(0).candidate(0).value,
+              "もう少しわかり易く");
+    EXPECT_EQ(segments.conversion_segment(1).candidates_size(), 1);
+    ASSERT_EQ(segments.conversion_segment(2).candidates_size(), 2);
+    EXPECT_EQ(segments.conversion_segment(2).candidate(1).cost, 1600);
+    EXPECT_EQ(segments.conversion_segment(2).candidate(1).attributes, flag);
+  }
+}
+
+TEST(ZenzFeedbackCandidateRewriterTest,
+     RejectsAmbiguousRepeatedAnchorAcrossTwoChanges) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  const std::string reading = "こうあおつ";
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted(reading, "japanese_only", "丁ああ丙"));
+  Segments segments;
+  AddSegment("こう", "甲", &segments);
+  AddSegment("あ", "あ", &segments);
+  AddSegment("おつ", "乙", &segments);
+
+  // Both 丁 | あ | あ丙 and 丁あ | あ | 丙 are possible. Neither may win.
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request =
+      CreateZenzFeedbackConversionRequest(false, reading);
+  EXPECT_FALSE(rewriter.Rewrite(request, &segments));
+  for (size_t i = 0; i < segments.conversion_segments_size(); ++i) {
+    EXPECT_EQ(segments.conversion_segment(i).candidates_size(), 1);
+  }
+}
+
+TEST(ZenzFeedbackCandidateRewriterTest,
+     RejectsTwoAdjacentUnverifiedChangedSegments) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  const std::string reading = "かれはてんてきです";
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted(reading, "japanese_only",
+                                   "彼が天敵です"));
+  Segments segments;
+  AddSegment("かれは", "彼は", &segments);
+  AddSegment("てんてきです", "点滴です", &segments);
+
+  // Zenz provides neither of the two replacement boundaries.
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request = CreateZenzFeedbackConversionRequest();
+  EXPECT_FALSE(rewriter.Rewrite(request, &segments));
+  EXPECT_EQ(segments.conversion_segment(0).candidates_size(), 1);
+  EXPECT_EQ(segments.conversion_segment(1).candidates_size(), 1);
+}
+
+TEST(ZenzFeedbackCandidateRewriterTest,
+     AllowsAdjacentChangesOnlyWhenAnExistingFullKeyCandidateAnchorsThem) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  const std::string reading = "かれはてんてきですまる";
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted(reading, "japanese_only",
+                                   "彼が天敵です。"));
+  Segments segments;
+  AddSegment("かれは", "彼は", &segments);
+  AddSegment("てんてきです", "点滴です", &segments);
+  AddSegment("まる", "。", &segments);
+
+  Segment* first = segments.mutable_conversion_segment(0);
+  converter::Candidate* existing = first->add_candidate();
+  *existing = first->candidate(0);
+  existing->value = "彼が";
+  existing->content_value = "彼が";
+  existing->cost = 1600;
+  existing->wcost = 1600;
+
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request =
+      CreateZenzFeedbackConversionRequest(true, reading);
+  ASSERT_TRUE(rewriter.Rewrite(request, &segments));
+  EXPECT_EQ(segments.conversion_segments_size(), 3);
+  EXPECT_EQ(segments.conversion_segment(0).candidates_size(), 2);
+  EXPECT_EQ(segments.conversion_segment(0).candidate(1).value, "彼が");
+  EXPECT_EQ(segments.conversion_segment(1).candidates_size(), 2);
+  EXPECT_EQ(segments.conversion_segment(1).candidate(1).value, "天敵です");
+  EXPECT_EQ(segments.conversion_segment(2).candidates_size(), 1);
+  EXPECT_EQ(segments.conversion_segment(2).candidate(0).value, "。");
+}
+
+TEST(ZenzFeedbackCandidateRewriterTest,
+     RejectsAdjacentCandidateWithNonmatchingNativeReading) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  const std::string reading = "かれはてんてきですまる";
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted(reading, "japanese_only",
+                                   "彼が天敵です。"));
+  Segments segments;
+  AddSegment("かれは", "彼は", &segments);
+  AddSegment("てんてきです", "点滴です", &segments);
+  AddSegment("まる", "。", &segments);
+
+  Segment* first = segments.mutable_conversion_segment(0);
+  converter::Candidate* existing = first->add_candidate();
+  *existing = first->candidate(0);
+  existing->key = "かれ";  // Does not consume this segment's full reading.
+  existing->value = "彼が";
+  existing->content_value = "彼が";
+
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request =
+      CreateZenzFeedbackConversionRequest(true, reading);
+  EXPECT_FALSE(rewriter.Rewrite(request, &segments));
+  EXPECT_EQ(segments.conversion_segment(0).candidates_size(), 2);
+  EXPECT_EQ(segments.conversion_segment(1).candidates_size(), 1);
+}
+
+TEST(ZenzFeedbackCandidateRewriterTest,
+     ReusesThreeSeparatedChangesWithoutAlteringFiveNativeBoundaries) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  const std::string reading = "できればほんのすこしだけください";
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted(reading, "japanese_only",
+                                   "できればほんのすこしだけください"));
+  Segments segments;
+  AddSegment("できれば", "出来れば", &segments);
+  AddSegment("ほんの", "ほんの", &segments);
+  AddSegment("すこし", "少し", &segments);
+  AddSegment("だけ", "だけ", &segments);
+  AddSegment("ください", "下さい", &segments);
+
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request =
+      CreateZenzFeedbackConversionRequest(true, reading);
+  ASSERT_TRUE(rewriter.Rewrite(request, &segments));
+  ASSERT_EQ(segments.conversion_segments_size(), 5);
+  EXPECT_EQ(segments.conversion_segment(0).candidate(1).value, "できれば");
+  EXPECT_EQ(segments.conversion_segment(1).candidates_size(), 1);
+  EXPECT_EQ(segments.conversion_segment(2).candidate(1).value, "すこし");
+  EXPECT_EQ(segments.conversion_segment(3).candidates_size(), 1);
+  EXPECT_EQ(segments.conversion_segment(4).candidate(1).value, "ください");
+}
+
+TEST(ZenzFeedbackCandidateRewriterTest,
+     ProtectedTopCandidateInLaterChangePreventsEarlierInsertion) {
+  ScopedUserProfileForZenzFeedbackCandidateRewriterTest profile;
+  ASSERT_TRUE(profile.ok());
+
+  const std::string reading = "もうすこしわかりやすくおしえてください";
+  session::ZenzFeedbackStore store;
+  ASSERT_TRUE(store.RecordAccepted(reading, "japanese_only",
+                                   "もう少しわかりやすく教えてください"));
+  Segments segments;
+  AddSegment("もうすこしわかりやすく", "もう少しわかり易く", &segments);
+  AddSegment("おしえて", "教えて", &segments);
+  AddSegment("ください", "下さい", &segments);
+  segments.mutable_conversion_segment(2)->mutable_candidate(0)->attributes |=
+      converter::Attribute::NO_MODIFICATION;
+
+  ZenzFeedbackCandidateRewriter rewriter;
+  const ConversionRequest request =
+      CreateZenzFeedbackConversionRequest(true, reading);
+  EXPECT_FALSE(rewriter.Rewrite(request, &segments));
+  EXPECT_EQ(segments.conversion_segment(0).candidates_size(), 1);
+  EXPECT_EQ(segments.conversion_segment(1).candidates_size(), 1);
+  EXPECT_EQ(segments.conversion_segment(2).candidates_size(), 1);
+  EXPECT_EQ(segments.conversion_segment(2).candidate(0).value, "下さい");
+}
+
 #else  // defined(_WIN32)
 
 TEST(ZenzFeedbackCandidateRewriterTest, SkippedOnNonWindows) {
-  GTEST_SKIP() << "Zenz feedback candidate rewriter uses LocalLow on Windows.";
+  GTEST_SKIP() << "This test suite is currently enabled only on Windows.";
 }
 
 #endif  // defined(_WIN32)

@@ -264,6 +264,7 @@ mozc_cc_library(
         "//base:util",
         "//base/strings:unicode",
         "//composer",
+        "//composer:english_input_exceptions",
         "//composer:key_event_util",
         "//composer:table",
         "//converter:converter_interface",
@@ -271,6 +272,7 @@ mozc_cc_library(
         "//dictionary:project_dictionary",
         "//engine:engine_converter_interface",
         "//engine:engine_interface",
+        "//engine:pinned_candidate_store",
         "//protocol:commands_cc_proto",
         "//protocol:config_cc_proto",
         "//transliteration",
@@ -281,6 +283,11 @@ mozc_cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
     ] + mozc_select(
+        linux = [
+            ":zenz_linux_scorer_launch_manager",
+            "//base:file_util",
+            "//base:system_util",
+        ],
         macos = [
             "//base:file_util",
             "//base:process",
@@ -303,6 +310,17 @@ mozc_cc_test(
     ),
 )
 
+# Worker-only lifetime tests; never start llama-server or the installed IME.
+mozc_cc_test(
+    name = "zenz_live_corrector_test",
+    size = "small",
+    srcs = ["zenz_live_corrector_test.cc"],
+    deps = [
+        ":session",
+        "//testing:gunit_main",
+    ],
+)
+
 mozc_cc_test(
     name = "zenz_unix_socket_client_test",
     size = "small",
@@ -319,6 +337,27 @@ mozc_cc_binary(
     name = "zenz_named_pipe_fake_server_test_helper",
     srcs = ["zenz_named_pipe_fake_server_test_helper.cc"],
     target_compatible_with = ["@platforms//os:windows"],
+)
+
+# Exercises the real POSIX scorer socket server against the real session
+# transport without launching a model, guard, or installed IME.
+mozc_cc_test(
+    name = "zenz_posix_server_client_integration_test",
+    size = "small",
+    srcs = ["zenz_posix_server_client_integration_test.cc"],
+    target_compatible_with = select({
+        "@platforms//os:linux": [],
+        "@platforms//os:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":session",
+        "//testing:gunit_main",
+        "//zenz:unix_socket_path",
+        "//zenz:wire_protocol",
+        "//zenz_scorer:posix_server",
+        "@com_google_absl//absl/time",
+    ],
 )
 
 mozc_cc_test(
@@ -482,6 +521,7 @@ mozc_cc_test(
         "//converter:converter_mock",
         "//converter:segments",
         "//data_manager/testing:mock_data_manager",
+        "//dictionary:dictionary_interface",
         "//dictionary:pos_matcher",
         "//dictionary:project_dictionary",
         "//engine",
@@ -489,9 +529,11 @@ mozc_cc_test(
         "//engine:engine_factory",
         "//engine:engine_mock",
         "//engine:mock_data_engine_factory",
+        "//engine:modules",
         "//protocol:candidate_window_cc_proto",
         "//protocol:commands_cc_proto",
         "//protocol:config_cc_proto",
+        "//protocol:user_dictionary_storage_cc_proto",
         "//request:conversion_request",
         "//request:request_test_util",
         "//rewriter:transliteration_rewriter",
@@ -569,14 +611,17 @@ mozc_cc_library(
         "//engine:supplemental_model_interface",
         "//protocol:commands_cc_proto",
         "//protocol:config_cc_proto",
+        "//protocol:dictionary_cost_limits",
         "//protocol:engine_builder_cc_proto",
         "//protocol:user_dictionary_storage_cc_proto",
         "//storage:lru_cache",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/flags:flag",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/random",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
     ] + mozc_select_enable_session_watchdog([
         "//base:process",
         ":session_watch_dog",
@@ -605,6 +650,26 @@ mozc_cc_library(
 )
 
 mozc_cc_test(
+    name = "session_handler_benchmark_test",
+    size = "small",
+    srcs = ["session_handler_benchmark_test.cc"],
+    tags = [
+        "manual",
+        "noandroid",
+    ],
+    deps = [
+        ":session_handler",
+        "//config:config_handler",
+        "//data_manager/oss:oss_data_manager",
+        "//engine",
+        "//protocol:commands_cc_proto",
+        "//protocol:config_cc_proto",
+        "//testing:benchmark",
+        "//testing:gunit_main",
+    ],
+)
+
+mozc_cc_test(
     name = "session_handler_test",
     size = "small",
     timeout = "long",
@@ -622,6 +687,7 @@ mozc_cc_test(
         ":session_handler_test_util",
         "//base:clock",
         "//base:clock_mock",
+        "//base:port",
         "//composer:query",
         "//config:config_handler",
         "//data_manager",
@@ -634,6 +700,7 @@ mozc_cc_test(
         "//engine:supplemental_model_interface",
         "//protocol:commands_cc_proto",
         "//protocol:config_cc_proto",
+        "//protocol:engine_builder_cc_proto",
         "//testing:gunit_main",
         "//testing:mozctest",
         "//testing:test_peer",
@@ -643,10 +710,34 @@ mozc_cc_test(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/time",
-    ] + mozc_select_enable_supplemental_model([
+    ] + mozc_select(
+        macos = [
+            ":macos_dictionary_cost_service",
+            "//ipc:macos_dictionary_cost_socket",
+        ],
+    ) + mozc_select_enable_supplemental_model([
         "//supplemental_model:supplemental_model_factory",
         "//supplemental_model:supplemental_model_registration",
     ]),
+)
+
+mozc_cc_library(
+    name = "macos_dictionary_cost_service",
+    srcs = ["macos_dictionary_cost_service.cc"],
+    hdrs = ["macos_dictionary_cost_service.h"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = ["//ipc:macos_dictionary_cost_socket"],
+)
+
+mozc_cc_test(
+    name = "macos_dictionary_cost_service_test",
+    size = "small",
+    srcs = ["macos_dictionary_cost_service_test.cc"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":macos_dictionary_cost_service",
+        "//ipc:macos_dictionary_cost_socket",
+    ],
 )
 
 mozc_cc_library(
@@ -668,7 +759,14 @@ mozc_cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
-    ],
+    ] + mozc_select(
+        macos = [
+            ":macos_dictionary_cost_service",
+            "//base:const",
+            "//base:system_util",
+            "//ipc:macos_dictionary_cost_socket",
+        ],
+    ),
 )
 
 mozc_cc_binary(
@@ -1119,5 +1217,40 @@ mozc_cc_test(
         "//protocol:commands_cc_proto",
         "//protocol:config_cc_proto",
         "//testing:gunit_main",
+    ],
+)
+
+# Linux-only long-lived spawning-thread manager for PR_SET_PDEATHSIG.
+# Used by the desktop Linux factory; packaging remains a separate gate.
+mozc_cc_library(
+    name = "zenz_linux_scorer_launch_manager",
+    srcs = ["zenz_linux_scorer_launch_manager.cc"],
+    hdrs = ["zenz_linux_scorer_launch_manager.h"],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//session:__pkg__"],
+)
+
+# SessionHandler-level external-dictionary integration tests (mock + OSS data).
+mozc_cc_test(
+    name = "external_dictionary_session_handler_e2e_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = ["external_dictionary_session_handler_e2e_test.cc"],
+    data = ["//data_manager/oss:mozc.data"],
+    deps = [
+        ":session_handler",
+        ":session_handler_test_util",
+        "//base:file_util",
+        "//base/file:temp_dir",
+        "//config:config_handler",
+        "//data_manager",
+        "//data_manager/testing:mock_data_manager",
+        "//dictionary:external_dictionary_manager",
+        "//engine",
+        "//protocol:candidate_window_cc_proto",
+        "//protocol:commands_cc_proto",
+        "//protocol:config_cc_proto",
+        "//testing:gunit_main",
+        "//testing:mozctest",
     ],
 )

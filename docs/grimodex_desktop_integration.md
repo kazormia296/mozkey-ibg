@@ -40,9 +40,14 @@ password context and never reads or sends surrounding text. Focus changes,
 secure-state changes, and document/view changes invalidate prior generations.
 
 Asynchronous edits and renderer callbacks are accepted only for the focused,
-non-secure generation that produced them. Candidate selection and highlight
-callbacks also carry a renderer token, so a click from a replaced candidate
-view cannot be rebound to the current composition.
+non-secure generation that produced them. macOS candidate callbacks carry a
+renderer token, so a click from a replaced candidate view cannot be rebound to
+the current composition. Windows selection, highlight, and submit callbacks
+use token-bearing registered messages. PIN/UNPIN use the dedicated
+`mozkeyibg.renderer.pin.message`; its 56-bit fingerprint must uniquely match a
+candidate in the latest visible snapshot, and TSF rechecks the focus, secure
+input, and output generations before dispatch. The fingerprint is a stale
+snapshot guard, not a cryptographic token.
 
 ## Consumer and package lifecycle
 

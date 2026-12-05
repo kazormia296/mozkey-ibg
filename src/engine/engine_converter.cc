@@ -51,15 +51,18 @@
 #include "base/util.h"
 #include "base/vlog.h"
 #include "composer/composer.h"
+#include "composer/english_input_exceptions.h"
 #include "config/config_handler.h"
 #include "converter/attribute.h"
 #include "converter/candidate.h"
 #include "converter/converter_interface.h"
 #include "converter/segments.h"
+#include "engine/candidate_deletion.h"
 #include "engine/candidate_list.h"
 #include "engine/contextual_candidate_reranker.h"
 #include "engine/engine_converter_interface.h"
 #include "engine/engine_output.h"
+#include "engine/pinned_candidate_store.h"
 #include "protocol/candidate_window.pb.h"
 #include "protocol/commands.pb.h"
 #include "protocol/config.pb.h"
@@ -351,6 +354,61 @@ absl::string_view GetCandidateShortcuts(
   return shortcut;
 }
 
+// Candidate-only exceptions describe the *whole typed token*. The normal
+// suggestion key may trim its final unresolved Roman consonant; that turns
+// "chatgpt" into a partial Japanese query and loses the spelling candidate.
+const composer::EnglishInputExceptions::Entry* ExactCandidateOnlyRule(
+    const composer::Composer& composer, const config::Config& config,
+    const commands::Request& request) {
+  if (!config.enable_english_input_exceptions() ||
+      config.preedit_method() != config::Config::ROMAN ||
+      request.special_romanji_table() != commands::Request::DEFAULT_TABLE ||
+      composer.suppress_language_aware_raw_input() ||
+      composer.GetInputMode() != transliteration::HIRAGANA ||
+      composer.GetInputFieldType() == commands::Context::PASSWORD ||
+      composer.GetCursor() != composer.GetLength()) {
+    return nullptr;
+  }
+  const auto* rule = composer::EnglishInputExceptions::Find(
+      config, composer.GetRawString());
+  return rule != nullptr &&
+                 rule->behavior() ==
+                     composer::EnglishInputExceptions::Entry::CANDIDATE_ONLY
+             ? rule
+             : nullptr;
+}
+
+// Only the *automatic live presentation* is forbidden from choosing the
+// English preferred spelling. Keep the converter running and preserve its
+// best available Japanese candidate. Explicit Space conversion is unchanged.
+bool PreferJapaneseOverCandidateOnlyEnglish(
+    const composer::Composer& composer, const config::Config& config,
+    const commands::Request& request, Segments* segments) {
+  const auto* rule = ExactCandidateOnlyRule(composer, config, request);
+  if (rule == nullptr || segments->conversion_segments_size() == 0) {
+    return true;
+  }
+  Segment* first = segments->mutable_conversion_segment(0);
+  if (first->candidates_size() == 0 ||
+      first->candidate(0).value != rule->preferred()) {
+    return true;
+  }
+  for (int i = 1; i < first->candidates_size(); ++i) {
+    const auto& candidate = first->candidate(i);
+    const Util::ScriptType script = Util::GetFirstScriptType(candidate.value);
+    if (candidate.value != rule->preferred() &&
+        (script == Util::HIRAGANA || script == Util::KATAKANA ||
+         script == Util::KANJI) &&
+        candidate.effective_converted_segment_count() == 1) {
+      first->move_candidate(i, 0);
+      return true;
+    }
+  }
+  // No Japanese candidate: let Session retain the unconverted composition,
+  // rather than displaying an English spelling the user did not select.
+  return false;
+}
+
 // Calculate cursor offset for committed text.
 int32_t CalculateCursorOffset(absl::string_view committed_text) {
   // If committed_text is a bracket pair, set the cursor in the middle.
@@ -570,11 +628,36 @@ bool EngineConverter::Convert(const composer::Composer& composer,
 
   ContextualCandidateReranker contextual_candidate_reranker;
   contextual_candidate_reranker.Rerank(&segments_, context.preceding_text());
+  if (preferences.prevent_candidate_only_english_auto_selection &&
+      !PreferJapaneseOverCandidateOnlyEnglish(
+          composer, *effective_config, *request_, &segments_)) {
+    ResetState();
+    return false;
+  }
   // The numeric TOP1 override belongs to the ZIP feature. When that feature
   // is disabled, retain the converter's original ranking even in live mode.
   if (preferences.prefer_zipcode_literal_top &&
       conversion_request.options().use_zip_code_conversion) {
     PreferStandalonePostalLiteral(composer, &segments_);
+  }
+
+  // Explicit user pin has higher priority than history, contextual reranking,
+  // and the normal one-segment ranking. Do not alter partial phrases or Zenz.
+  if (!effective_config->incognito_mode() &&
+      segments_.conversion_segments_size() == 1) {
+    Segment* segment = segments_.mutable_conversion_segment(0);
+    const auto pinned = PinnedCandidateStore::Instance().Lookup(segment->key());
+    if (pinned.has_value()) {
+      for (size_t i = 0; i < segment->candidates_size(); ++i) {
+        const converter::Candidate& candidate = segment->candidate(i);
+        if (candidate.key == segment->key() && candidate.value == *pinned &&
+            !(candidate.attributes & converter::Attribute::COMMAND_CANDIDATE) &&
+            candidate.effective_converted_segment_count() == 1) {
+          segment->move_candidate(i, 0);
+          break;
+        }
+      }
+    }
   }
 
 #if defined(_WIN32) && defined(MOZC_LEFT_CONTEXT_DEBUG)
@@ -1030,15 +1113,20 @@ bool EngineConverter::Suggest(const composer::Composer& composer,
   }
 
   DCHECK(config_);
-  const ConversionRequest conversion_request =
-      ConversionRequestBuilder()
-          .SetComposer(composer)
-          .SetRequestView(*request_)
-          .SetContextView(context)
-          .SetConfigView(*config_)
-          .SetOptions(std::move(options))
-          .SetProjectDictionary(PinnedProjectDictionary())
-          .Build();
+  ConversionRequestBuilder suggestion_builder;
+  suggestion_builder.SetComposer(composer)
+      .SetRequestView(*request_)
+      .SetContextView(context)
+      .SetConfigView(*config_)
+      .SetOptions(std::move(options))
+      .SetProjectDictionary(PinnedProjectDictionary());
+  if (!use_partial_composition && !use_prediction_candidate &&
+      ExactCandidateOnlyRule(composer, *config_, *request_) != nullptr) {
+    // The full conversion key includes the unresolved final Roman suffix.
+    // Other suggestions must retain their original predictive trimming.
+    suggestion_builder.SetKey(composer.GetQueryForConversion());
+  }
+  const ConversionRequest conversion_request = suggestion_builder.Build();
 
   std::vector<typing_correction::WholeSequenceConversion>
       shadow_predictions;
@@ -2077,6 +2165,10 @@ void EngineConverter::Revert() {
   project_dictionary_registry_.EndComposition();
 }
 
+void EngineConverter::ConfirmLastCommitLearning() {
+  converter_->DiscardConversionRevertState(&segments_);
+}
+
 bool EngineConverter::DeleteCandidateFromHistory(std::optional<int> id) {
   if (id == std::nullopt) {
     if (!candidate_list_.focused()) {
@@ -2111,14 +2203,16 @@ bool EngineConverter::DeleteOrSuppressCandidate(std::optional<int> id) {
   }
 
   const Segment& segment = segments_.conversion_segment(segment_index_);
-  if (!segment.is_valid_index(*id)) {
+  const CandidateDeletionAction action = GetCandidateDeletionAction(
+      segment, *id, AllowsLastCandidateSuppression());
+  if (action == CandidateDeletionAction::kNone) {
     return false;
   }
-
   // Preserve the existing meaning first: if this exact candidate has any
   // deletable predictor/segment history, Ctrl+Del removes that history only.
   // Suppression is a fallback only when no history entry could be deleted.
-  if (converter_->DeleteCandidateFromHistory(
+  if (action == CandidateDeletionAction::kDeleteHistory &&
+      converter_->DeleteCandidateFromHistory(
           segments_, segments_.history_segments_size() + segment_index_, *id)) {
     return true;
   }
@@ -2486,6 +2580,18 @@ void MaybeFillConfig(converter::Candidate::Command command,
     case converter::Candidate::DISABLE_PRESENTATION_MODE:
       output->mutable_config()->set_presentation_mode(false);
       break;
+    case converter::Candidate::ENABLE_LIVE_CONVERSION:
+      output->mutable_config()->set_use_live_conversion(true);
+      break;
+    case converter::Candidate::DISABLE_LIVE_CONVERSION:
+      output->mutable_config()->set_use_live_conversion(false);
+      break;
+    case converter::Candidate::ENABLE_ZENZ_LIVE_CORRECTION:
+      output->mutable_config()->set_use_zenz_live_correction(true);
+      break;
+    case converter::Candidate::DISABLE_ZENZ_LIVE_CORRECTION:
+      output->mutable_config()->set_use_zenz_live_correction(false);
+      break;
     default:
       LOG(WARNING) << "Unknown command: " << command;
       break;
@@ -2496,6 +2602,56 @@ void MaybeFillConfig(converter::Candidate::Command command,
 void EngineConverter::FillPreedit(const composer::Composer& composer,
                                   commands::Preedit* preedit) const {
   output::FillPreedit(composer, preedit);
+}
+
+bool EngineConverter::CanPinCandidate(int candidate_id,
+                                      absl::string_view reading,
+                                      absl::string_view value) const {
+  // This predicate is shared by the renderer annotation and the Session
+  // write guard. Do not persist an entry the converter cannot promote.
+  if (!CheckState(CONVERSION) ||
+      request_type_ != ConversionRequest::CONVERSION ||
+      config_->incognito_mode() ||
+      segments_.conversion_segments_size() != 1 || segment_index_ != 0 ||
+      !candidate_list_visible_ || candidate_id < 0) {
+    return false;
+  }
+  const Segment& segment = segments_.conversion_segment(0);
+  if (segment.key() != reading || !segment.is_valid_index(candidate_id)) {
+    return false;
+  }
+  const converter::Candidate& candidate = segment.candidate(candidate_id);
+  if (candidate.key != reading || candidate.value != value ||
+      (candidate.attributes & converter::Attribute::COMMAND_CANDIDATE) ||
+      candidate.effective_converted_segment_count() != 1) {
+    return false;
+  }
+  // A valid segment ID need not be present in the currently displayed list
+  // (e.g. de-duplicated or not yet appended candidates).
+  for (size_t i = 0; i < candidate_list_.size(); ++i) {
+    const Candidate& visible = candidate_list_.candidate(i);
+    if (!visible.HasSubcandidateList() && visible.id() == candidate_id) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool EngineConverter::PromotePinnedCandidate(int candidate_id,
+                                             absl::string_view reading,
+                                             absl::string_view value) {
+  // Preserve the exact candidate identity: two entries may have the same
+  // surface with different attributes. Never fall back to a value-only match.
+  if (!CanPinCandidate(candidate_id, reading, value)) return false;
+  Segment* segment = segments_.mutable_conversion_segment(0);
+  if (candidate_id != 0) segment->move_candidate(candidate_id, 0);
+  // Recreate integer IDs and highlight the newly pinned top row. No second
+  // converter invocation, history update, or Zenz inference is necessary.
+  UpdateCandidateList();
+  if (!candidate_list_.MoveToId(0)) return false;
+  UpdateSelectedCandidateIndex();
+  ResetResult();
+  return true;
 }
 
 bool EngineConverter::GetConversionSegmentKeys(
@@ -2555,6 +2711,51 @@ bool EngineConverter::GetSelectedProperNounSpans(
       selected.key_offset += key_offset;
       selected.value_offset += value_offset;
       spans->push_back(std::move(selected));
+    }
+    key_offset += candidate.key.size();
+    value_offset += candidate.value.size();
+  }
+  return !spans->empty();
+}
+
+bool EngineConverter::GetSelectedUserDictionarySpans(
+    std::vector<converter::UserDictionarySpan>* spans) const {
+  if (spans == nullptr) {
+    return false;
+  }
+  spans->clear();
+  if (!CheckState(CONVERSION) || segments_.conversion_segments_size() == 0) {
+    return false;
+  }
+
+  size_t key_offset = 0;
+  size_t value_offset = 0;
+  for (size_t i = 0; i < segments_.conversion_segments_size();
+       i += GetSegmentSpan(i)) {
+    const converter::Candidate& candidate = GetSelectedCandidate(i);
+    if (candidate.key.empty() || candidate.value.empty()) {
+      spans->clear();
+      return false;
+    }
+    if (candidate.attributes & converter::Attribute::USER_DICTIONARY) {
+      for (const converter::UserDictionarySpan& span :
+           candidate.user_dictionary_spans) {
+        // Rewriters can invalidate offsets. Verify both strings at the
+        // original offsets; never relocate a stale span by substring search.
+        if (span.key.empty() || span.value.empty() ||
+            span.key_offset > candidate.key.size() ||
+            span.value_offset > candidate.value.size() ||
+            candidate.key.compare(span.key_offset, span.key.size(),
+                                  span.key) != 0 ||
+            candidate.value.compare(span.value_offset, span.value.size(),
+                                    span.value) != 0) {
+          continue;
+        }
+        converter::UserDictionarySpan selected = span;
+        selected.key_offset += key_offset;
+        selected.value_offset += value_offset;
+        spans->push_back(std::move(selected));
+      }
     }
     key_offset += candidate.key.size();
     value_offset += candidate.value.size();
@@ -3035,6 +3236,10 @@ bool EngineConverter::MaybePerformCommandCandidate(const size_t index,
         case converter::Candidate::DISABLE_INCOGNITO_MODE:
         case converter::Candidate::ENABLE_PRESENTATION_MODE:
         case converter::Candidate::DISABLE_PRESENTATION_MODE:
+        case converter::Candidate::ENABLE_LIVE_CONVERSION:
+        case converter::Candidate::DISABLE_LIVE_CONVERSION:
+        case converter::Candidate::ENABLE_ZENZ_LIVE_CORRECTION:
+        case converter::Candidate::DISABLE_ZENZ_LIVE_CORRECTION:
           updated_command_ = candidate.command;
           break;
         default:
@@ -3262,7 +3467,20 @@ void EngineConverter::FillCandidateWindow(
 
   const Segment& segment = segments_.conversion_segment(segment_index_);
   output::FillCandidateWindow(segment, candidate_list_, position,
-                              candidate_window);
+                              candidate_window,
+                              AllowsLastCandidateSuppression());
+  // The renderer owns only presentation. The server annotates which visible
+  // candidate matches the persisted pin for the exact single-segment reading.
+  if (CheckState(CONVERSION) && request_type_ == ConversionRequest::CONVERSION &&
+      segments_.conversion_segments_size() == 1 && !config_->incognito_mode()) {
+    candidate_window->set_pin_reading(std::string(segment.key()));
+    const auto pinned = PinnedCandidateStore::Instance().Lookup(segment.key());
+    for (auto& c : *candidate_window->mutable_candidate()) {
+      if (!c.has_id()) continue;
+      c.set_pin_eligible(CanPinCandidate(c.id(), segment.key(), c.value()));
+      if (pinned.has_value()) c.set_pinned(c.value() == *pinned);
+    }
+  }
 
   // Shortcut keys
   if (CheckState(PREDICTION | CONVERSION)) {
@@ -3353,7 +3571,8 @@ void EngineConverter::FillAllCandidateWords(
     return;
   }
   const Segment& segment = segments_.conversion_segment(segment_index_);
-  output::FillAllCandidateWords(segment, candidate_list_, category, candidates);
+  output::FillAllCandidateWords(segment, candidate_list_, category, candidates,
+                                AllowsLastCandidateSuppression());
 }
 
 void EngineConverter::FillIncognitoCandidateWords(

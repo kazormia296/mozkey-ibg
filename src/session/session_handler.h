@@ -35,10 +35,13 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/random/random.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "composer/table.h"
 #include "engine/engine_interface.h"
 #include "protocol/commands.pb.h"
@@ -56,6 +59,9 @@ namespace mozc {
 
 class SessionHandler {
  public:
+  // Wildcard entry allowing all engine and supplemental-model reload paths.
+  static constexpr absl::string_view kAllowAllEngineReloadPaths = "*";
+
   explicit SessionHandler(std::unique_ptr<EngineInterface> engine);
   SessionHandler(const SessionHandler&) = delete;
   SessionHandler& operator=(const SessionHandler&) = delete;
@@ -65,6 +71,13 @@ class SessionHandler {
   bool IsAvailable() const;
 
   bool EvalCommand(commands::Command* command);
+
+  // Dedicated, read-only dictionary-cost wire endpoint. Never dispatches
+  // arbitrary commands, updates session state, or runs EvalCommand's hooks.
+  // Returns whether a response was serialized (including SESSION_FAILURE).
+  // The caller must serialize this operation with ordinary SessionHandler use.
+  bool ProcessDictionaryCostRequest(absl::string_view request,
+                                    std::string* response) const;
 
   // Starts watch dog timer to cleanup sessions.
   void StartWatchDog();
@@ -76,7 +89,11 @@ class SessionHandler {
 
   const EngineInterface& engine() const { return *engine_; }
 
+  // Replace the allowed reload paths. An empty list disables external reload.
+  void SetAllowedEngineReloadPaths(absl::Span<const absl::string_view> paths);
+
  private:
+  friend class EngineReloadAccessorTestPeer;
   friend class KeyMapManagerAccessorTestPeer;
 
   using SessionMap =
@@ -104,16 +121,21 @@ class SessionHandler {
   bool ReloadAndWait(commands::Command* command);
   bool GetConfig(commands::Command* command);
   bool SetConfig(commands::Command* command);
+  bool CompareAndSetConfig(commands::Command* command);
   // Updates all the sessions by UpdateSessions() with given |request|.
   bool SetRequest(commands::Command* command);
-  // Update sessions if ConfigHandler::GetSharedConfig() is updated
-  // or `request` is not null. This method doesn't reload the sessions.
+  // Update sessions when config or request changes. Force initialization for
+  // new sessions and preserve the explicit reload path's refresh semantics.
+  // Does not reload dictionary/history data.
   void UpdateSessions(
-      std::unique_ptr<const commands::Request> request = nullptr);
+      std::unique_ptr<const commands::Request> request = nullptr,
+      bool force = false);
 
   bool Cleanup(commands::Command* command);
   bool ImportUserDictionary(commands::Command* command);
   bool AddUserHistory(commands::Command* command);
+  bool LookupDictionaryCostEntries(commands::Command* command) const;
+  bool IsEngineReloadPathAllowed(absl::string_view path) const;
   bool SendEngineReloadRequest(commands::Command* command);
   bool NoOperation(commands::Command* command);
   bool ReloadSupplementalModel(commands::Command* command);
@@ -129,6 +151,8 @@ class SessionHandler {
 #ifndef MOZC_DISABLE_SESSION_WATCHDOG
   std::optional<SessionWatchDog> session_watch_dog_;
 #endif  // MOZC_DISABLE_SESSION_WATCHDOG
+  // Empty on desktop by default; mobile platforms permit all paths.
+  absl::flat_hash_set<std::string> allowed_engine_reload_paths_;
   bool is_available_ = false;
   uint32_t max_session_size_ = 0;
   absl::Time last_session_empty_time_ = absl::InfinitePast();

@@ -57,6 +57,116 @@ def parse_version(value: str) -> tuple[int, int, int]:
     return tuple(int(n) for n in value.split("."))  # type: ignore[return-value]
 
 
+def check_dictionary_notices(repo: pathlib.Path) -> None:
+    """Check the displayed source identities against the release dictionary lock.
+
+    This is a documentation consistency check, not a license or provenance
+    determination. A new source or notice layout requires an explicit review.
+    """
+    lock = json.loads((repo / "tools/dictionary/daily_sources.lock.json").read_text(
+        encoding="utf-8-sig"))
+    require(isinstance(lock, dict) and
+            lock.get("schema_version") == "mozkey.daily_dictionary_source_lock.v2" and
+            set(lock) == {"schema_version", "profiles", "sources"},
+            "Release dictionary lock schema changed; review notices")
+    profiles = lock["profiles"]
+    sources = lock["sources"]
+    release_ids = {
+        "merge-ut-dictionaries", "mozcdic-ut-place-names",
+        "mozcdic-ut-sudachidict", "mozcdic-ut-personal-names",
+        "jawiki-dump-index",
+    }
+    nico_id = "dic-nico-intersection-pixiv"
+    require(isinstance(profiles, dict) and
+            set(profiles) == {"release-approved-only", "local-evaluation"} and
+            isinstance(sources, dict) and set(sources) == release_ids | {nico_id},
+            "Release dictionary sources changed; review notices")
+    public = profiles["release-approved-only"]
+    local = profiles["local-evaluation"]
+    public_ids = public.get("source_ids") if isinstance(public, dict) else None
+    local_ids = local.get("source_ids") if isinstance(local, dict) else None
+    require(isinstance(public_ids, list) and all(isinstance(item, str) for item in public_ids) and
+            nico_id not in public_ids,
+            "Nico/Pixiv must remain excluded from the release profile")
+    require(len(public_ids) == len(release_ids) and set(public_ids) == release_ids and
+            isinstance(local_ids, list) and all(isinstance(item, str) for item in local_ids) and
+            len(local_ids) == len(release_ids) + 1 and set(local_ids) == release_ids | {nico_id},
+            "Release dictionary profile sources changed; review notices")
+    notice = (repo / "src/data/installer/DICTIONARY_NOTICES.md").read_text(
+        encoding="utf-8-sig")
+    parts = re.split(r"^#{2,6} ([^\n]+)\n", notice, flags=re.M)
+    sections: dict[str, str] = {}
+    for heading, body in zip(parts[1::2], parts[2::2]):
+        require(heading not in sections, f"Duplicate dictionary notice section: {heading}")
+        sections[heading] = body
+
+    def field(heading: str, label: str, expected: str) -> None:
+        require(heading in sections, f"Missing dictionary notice section: {heading}")
+        values = re.findall(rf"^- {re.escape(label)}:[ \t]*(?:\n[ \t]+)?([^\n]*)$",
+                            sections[heading], re.M)
+        require(values == [expected],
+                f"Dictionary notice mismatch: {heading} / {label}; "
+                f"expected {expected!r}, found {values!r}")
+
+    def revision(heading: str, value: str) -> None:
+        require(isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{40}", value)),
+                f"Invalid locked revision: {heading}")
+        field(heading, "Locked revision", f"`{value}`")
+
+    def source(heading: str, label: str, source_id: str) -> None:
+        entry = sources[source_id]
+        require(isinstance(entry, dict) and entry.get("release_approved") is True and
+                entry.get("local_evaluation_only") is False and
+                isinstance(entry.get("repository"), str),
+                f"Invalid release dictionary source: {source_id}")
+        field(heading, label, entry["repository"].removesuffix(".git"))
+        revision(heading, entry.get("revision"))
+
+    source("merge-ut-dictionaries — dictionary construction", "Source",
+           "merge-ut-dictionaries")
+    child_sections = {
+        "mozcdic-ut-place-names": ("Place names / Japan Post postal-code data", "Source"),
+        "mozcdic-ut-sudachidict": ("SudachiDict-derived entries", "Converted dictionary"),
+    }
+    for source_id, (heading, label) in child_sections.items():
+        source(heading, label, source_id)
+    source("Personal names", "Source", "mozcdic-ut-personal-names")
+
+    heading = "Japanese Wikipedia index used for cost calculation"
+    wiki = sources["jawiki-dump-index"]
+    payload = wiki.get("payloads", {}).get("multistream_index") if isinstance(wiki, dict) else None
+    require(isinstance(wiki, dict) and wiki.get("release_approved") is True and
+            wiki.get("local_evaluation_only") is False and isinstance(payload, dict) and
+            isinstance(wiki.get("version"), str) and
+            bool(re.fullmatch(r"[0-9]{8}", wiki["version"])) and
+            isinstance(payload.get("path"), str) and isinstance(payload.get("url"), str) and
+            isinstance(payload.get("sha256"), str) and
+            bool(re.fullmatch(r"[0-9A-Fa-f]{64}", payload["sha256"])),
+            "Invalid release Wikipedia source lock")
+    field(heading, "Snapshot", f"`{wiki['version']}`")
+    field(heading, "Locked file", f"`{payload['path']}`")
+    field(heading, "Source URL", payload["url"])
+    field(heading, "Locked SHA-256", f"`{payload['sha256']}`")
+
+    heading = "Nico Nico Encyclopedia / pixiv Encyclopedia intersection"
+    nico = sources[nico_id]
+    require(isinstance(nico, dict) and nico.get("release_approved") is False and
+            nico.get("local_evaluation_only") is True and
+            isinstance(nico.get("repository"), str) and
+            isinstance(nico.get("revision"), str) and
+            bool(re.fullmatch(r"[0-9a-f]{40}", nico["revision"])),
+            "Nico/Pixiv must remain local-evaluation-only")
+    require("**Not included in Mozkey IbG public artifacts.**" in sections.get(heading, "") and
+            "`release-approved-only` profile excludes this source" in sections.get(heading, ""),
+            "Nico/Pixiv notice must state its public-artifact exclusion")
+    field(heading, "Original project", nico["repository"].removesuffix(".git"))
+    local_pins = re.findall(r"^\s*\(local-evaluation pin: `([^`]+)`\)$",
+                            sections[heading], re.M)
+    require(local_pins == [nico["revision"]],
+            f"Dictionary notice mismatch: {heading} / local-evaluation pin; "
+            f"expected {nico['revision']!r}, found {local_pins!r}")
+
+
 def check_contract(repo: pathlib.Path, requested_version: str) -> dict:
     parts = load_release_parts(repo / "src/version.bzl")
     expected = parse_version(requested_version)
@@ -104,7 +214,9 @@ def check_contract(repo: pathlib.Path, requested_version: str) -> dict:
         require(lock["windows"][arch].get("pe_machine", "").lower() ==
                 {"x64": "0x8664", "arm64": "0xaa64"}[arch],
                 f"Pinned {arch} PE architecture changed")
+    check_dictionary_notices(repo)
     return {
+        "dictionary_notices_match_lock": True,
         "release_version": requested_version,
         "expected_release_filenames": {
             "windows_x64": artifact_name(requested_version, ReleaseTarget("windows", "x64", "msi")),

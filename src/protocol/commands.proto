@@ -471,6 +471,10 @@ message SessionCommand {
     // Continue an interrupted user keymap macro after a client callback or
     // a bounded timer. Requires command_sequence_generation to reject stales.
     RESUME_COMMAND_SEQUENCE = 31;
+
+    // Explicit user preference; does not commit a candidate.
+    PIN_CANDIDATE = 32;
+    UNPIN_CANDIDATE = 33;
   }
   required CommandType type = 1;
 
@@ -515,12 +519,13 @@ message SessionCommand {
   // Reading at the time when the delayed live conversion was scheduled.
   optional string live_conversion_key = 13;
   optional uint32 command_sequence_generation = 14;
-
   // Opaque provenance token echoed by out-of-process renderer callbacks.
   // Platform clients must reject callbacks whose token does not match the
   // RendererCommand that produced the currently visible UI.
   // Mozkey IbG-specific; numbered outside the upstream Mozkey range.
   optional uint64 renderer_callback_token = 2001;
+  // Exact reading captured by the renderer to reject stale candidate IDs.
+  optional string pin_reading = 15;
 }
 
 // Desktop Grimodex metadata carried on every key and session command.  Project
@@ -634,6 +639,10 @@ message Capability {
   }
   optional TextDeletionCapabilityType text_deletion = 1
       [default = NO_TEXT_DELETION_CAPABILITY];
+
+  // Session creation only: use ordinary conversion in dictionary editing
+  // tools without modifying the user's global configuration.
+  optional bool suppress_live_conversion = 2 [default = false];
 }
 
 // Next ID: 158
@@ -1135,6 +1144,32 @@ message UserHistoryData {
   optional string value = 2;
 }
 
+// Local, read-only dictionary word-cost inspection request.
+message DictionaryCostLookupRequest {
+  optional string reading = 1;
+  optional uint32 max_entries_per_source = 2 [default = 128];
+}
+
+message DictionaryCostEntry {
+  enum Source {
+    SYSTEM = 0;
+    USER = 1;
+  }
+  optional Source source = 1;
+  optional string reading = 2;
+  optional string value = 3;
+  optional int32 cost = 4;
+  optional uint32 lid = 5;
+  optional uint32 rid = 6;
+  optional uint32 attributes = 7;
+}
+
+message DictionaryCostLookupResult {
+  repeated DictionaryCostEntry entries = 1;
+  optional bool system_truncated = 2;
+  optional bool user_truncated = 3;
+}
+
 message Input {
   enum CommandType {
     NONE = 0;
@@ -1226,10 +1261,16 @@ message Input {
     // Add a specific entry to the user history storage.
     ADD_USER_HISTORY = 32;
 
+    // Read-only dictionary metadata query for the native cost editor.
+    LOOKUP_DICTIONARY_COST_ENTRIES = 33;
+
+    // Atomically compare the current config and save the requested config.
+    COMPARE_AND_SET_CONFIG = 34;
+
     // Number of commands.
     // When new command is added, the command should use below number
     // and NUM_OF_COMMANDS should be incremented.
-    NUM_OF_COMMANDS = 33;
+    NUM_OF_COMMANDS = 35;
   }
   required CommandType type = 1;
 
@@ -1309,6 +1350,11 @@ message Input {
   optional mozc.EngineReloadRequest engine_reload_request = 15;
 
   optional UserHistoryData user_history_data = 18;
+
+  optional DictionaryCostLookupRequest dictionary_cost_lookup_request = 19;
+
+  // Required for COMPARE_AND_SET_CONFIG. Full server snapshot, not UI state.
+  optional mozc.config.Config expected_config = 20;
 
   reserved 16;  // deprecated check_spelling_request
 }
@@ -1450,7 +1496,7 @@ message DeletionRange {
   optional int32 length = 2;
 }
 
-// Next ID: 33
+// Next ID: 36
 message Output {
   optional uint64 id = 1 [jstype = JS_STRING];
 
@@ -1574,6 +1620,22 @@ message Output {
   // must bound the text eventually written to Context::zenz_*_text.
   optional uint32 zenz_preceding_text_request_length = 1001 [default = 0];
   optional uint32 zenz_following_text_request_length = 1002 [default = 0];
+
+  // Raw dictionary entries. No user data is sent to a remote service.
+  optional DictionaryCostLookupResult dictionary_cost_lookup_result = 34;
+
+  // Explicit acknowledgement; absent on older servers. On success, config
+  // contains the exact committed (or unchanged) server snapshot. For legacy
+  // SET_CONFIG and input commands, failure means persistence failed; config
+  // may contain a runtime-only update. Conditional saves never publish on failure.
+  enum ConfigUpdateResult {
+    CONFIG_UPDATE_FAILED = 0;
+    CONFIG_UPDATE_SUCCESS = 1;
+    CONFIG_UPDATE_CONFLICT = 2;
+    // Client could not verify the outcome. Never retry as an unconditional save.
+    CONFIG_UPDATE_UNKNOWN = 3;
+  }
+  optional ConfigUpdateResult config_update_result = 35;
 
   reserved 19;  // Deprecated storage_entry
   reserved 20;  // Deprecated cloud_sync_status

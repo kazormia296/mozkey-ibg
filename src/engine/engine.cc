@@ -29,27 +29,37 @@
 
 #include "engine/engine.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "base/util.h"
 #include "converter/converter.h"
 #include "converter/converter_interface.h"
 #include "converter/immutable_converter.h"
 #include "converter/immutable_converter_interface.h"
+#include "config/config_handler.h"
+#include "config/external_dictionary_config.h"
 #include "data_manager/data_manager.h"
+#include "dictionary/dictionary_impl.h"
+#include "dictionary/external_dictionary_manager.h"
 #include "dictionary/user_dictionary.h"
 #include "engine/data_loader.h"
+#include "engine/dictionary_cost_response.h"
 #include "engine/minimal_converter.h"
 #include "engine/modules.h"
 #include "engine/supplemental_model_interface.h"
 #include "prediction/predictor.h"
+#include "protocol/dictionary_cost_limits.h"
 #include "protocol/engine_builder.pb.h"
 #include "rewriter/rewriter.h"
 #include "rewriter/rewriter_interface.h"
@@ -69,6 +79,33 @@
 #endif
 
 namespace mozc {
+namespace {
+
+using ExternalSource = dictionary::ExternalDictionaryManager::SourceSpec;
+
+// Only active paths, their order and matching modes affect the manager.
+std::vector<ExternalSource> GetActiveExternalSources(
+    const config::Config& config) {
+  std::vector<ExternalSource> sources;
+  if (config.enable_external_dictionary()) {
+    using SourceOptions = config::ExternalDictionarySourceOptions;
+    for (const auto& source : config::GetExternalDictionarySources(config)) {
+      sources.push_back({source.path(),
+                         source.match_mode() == SourceOptions::EXACT_AND_PREFIX});
+    }
+  }
+  return sources;
+}
+
+// Cold start and explicit reload reconcile the manager with the current config.
+void ConfigureExternalDictionary(const engine::Modules& modules) {
+  const auto manager = modules.GetExternalDictionaryManager();
+  if (!manager) return;
+  manager->SetSources(
+      GetActiveExternalSources(*config::ConfigHandler::GetSharedConfig()));
+}
+
+}  // namespace
 
 absl::StatusOr<std::unique_ptr<Engine>> Engine::CreateEngine(
     std::unique_ptr<const DataManager> data_manager) {
@@ -125,6 +162,9 @@ absl::Status Engine::Init(std::unique_ptr<engine::Modules> modules) {
           Environ::GetEnv("MOZKEY_GRIMODEX_SCOPE"));
 #endif
 
+  // Configure newly constructed modules as well as module replacements;
+  // otherwise cold start would require a manual RELOAD command.
+  ConfigureExternalDictionary(*modules);
   auto immutable_converter_factory = [](const engine::Modules& modules) {
     return std::make_unique<ImmutableConverter>(modules);
   };
@@ -190,13 +230,61 @@ absl::Status Engine::Init(std::unique_ptr<engine::Modules> modules) {
   return absl::OkStatus();
 }
 
-bool Engine::Reload() { return converter_ && converter_->Reload(); }
+void Engine::ApplyConfig(const config::Config& previous,
+                         const config::Config& current) {
+  if (!converter_) return;
+  const auto manager = converter_->modules().GetExternalDictionaryManager();
+  if (!manager) return;
+  const auto old_sources = GetActiveExternalSources(previous);
+  auto sources = GetActiveExternalSources(current);
+  if (std::equal(old_sources.begin(), old_sources.end(), sources.begin(),
+                 sources.end(),
+                 [](const ExternalSource& a, const ExternalSource& b) {
+                   return a.path == b.path && a.allow_prefix == b.allow_prefix;
+                 })) {
+    return;
+  }
+  // Avoid entering the manager's lock at all for unrelated config changes.
+  manager->SetSources(std::move(sources));
+}
+
+bool Engine::Reload() {
+  if (!converter_) return false;
+  ConfigureExternalDictionary(converter_->modules());
+  return converter_->Reload();
+}
 
 bool Engine::Sync() { return converter_ && converter_->Sync(); }
 
 bool Engine::Wait() { return converter_ && converter_->Wait(); }
 
 bool Engine::ReloadAndWait() { return Reload() && Wait(); }
+
+bool Engine::LookupDictionaryCostEntries(
+    absl::string_view reading, uint32_t max_entries_per_source,
+    commands::DictionaryCostLookupResult* result) const {
+  if (result == nullptr) {
+    return false;
+  }
+  result->Clear();
+  if (!converter_ || reading.empty() ||
+      reading.size() > commands::kDictionaryCostMaxReadingBytes ||
+      !Util::IsValidUtf8(reading) || max_entries_per_source == 0) {
+    return false;
+  }
+  // Decline for alternative or mock dictionaries without the concrete API.
+  const auto* dictionary_impl = dynamic_cast<const dictionary::DictionaryImpl*>(
+      &converter_->modules().GetDictionary());
+  if (dictionary_impl == nullptr) {
+    return false;
+  }
+  const dictionary::DictionaryCostLookupResult raw =
+      dictionary_impl->LookupExactCostEntries(
+          reading, std::min(max_entries_per_source,
+                            commands::kDictionaryCostMaxEntriesPerSource));
+  engine::internal::BuildBoundedDictionaryCostResponse(raw, result);
+  return true;
+}
 
 bool Engine::ClearUserHistory() {
   if (converter_) {

@@ -101,6 +101,8 @@ do not use.
   the installed product, because its redistribution conditions are not explicit
   enough. It is pinned only for the `local-evaluation` profile; the statements
   below apply to such local builds.
+- Imported source: https://github.com/Niccori250k/dic-nico-intersection-pixiv
+- Locked revision: `4f0e88462bf4e864cd94ced5cab3242d21c503c0`
 - Original project: https://github.com/ncaq/dic-nico-intersection-pixiv
   (local-evaluation pin: `db8953c31d30528515d9d1ccf103cd337f4a108d`)
 - Upstream Mozkey's Windows `daily` importer default:

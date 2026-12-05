@@ -67,7 +67,9 @@ class ComposerData {
                commands::Context::InputFieldType input_field_type,
                std::string source_text,
                std::vector<commands::SessionCommand::CompositionEvent>
-                   compositions_for_handwriting);
+                   compositions_for_handwriting,
+               bool suppress_language_aware_raw_input = false,
+               bool has_shifted_ascii_rescue_context = false);
 
   // Copyable and movable.
   ComposerData(const ComposerData& other) = default;
@@ -77,7 +79,19 @@ class ComposerData {
 
   transliteration::TransliterationType GetInputMode() const;
 
-  // Returns the input field type captured when ComposerData was created.
+  // True if explicit Japanese-mode selection disabled raw-ASCII rescue for
+  // the current composition. This is a snapshot of Composer's semantic state.
+  bool suppress_language_aware_raw_input() const {
+    return suppress_language_aware_raw_input_;
+  }
+
+  // True when an actual shifted uppercase run reverted to Japanese input
+  // and its originating prefix has not been edited away.
+  bool has_shifted_ascii_rescue_context() const {
+    return has_shifted_ascii_rescue_context_;
+  }
+
+  // Returns input field type captured when ComposerData was created.
   // This is authoritative even if commands::Context omits input_field_type.
   commands::Context::InputFieldType GetInputFieldType() const {
     return input_field_type_;
@@ -91,6 +105,10 @@ class ComposerData {
 
   // Returns a prediction query trimmed the tail alphabet characters.
   std::string GetQueryForPrediction() const;
+
+  // Returns unresolved trailing Roman input from this immutable snapshot.
+  // Independent of the pending-Roman display/dimming preference.
+  size_t GetPendingRomanInputLength() const;
 
   // Returns a expanded prediction query.
   std::pair<std::string, absl::btree_set<std::string>> GetQueriesForPrediction()
@@ -114,6 +132,8 @@ class ComposerData {
   // composition, GetRawSubString(0, 2) returns "sashi".
   std::string GetRawSubString(size_t position, size_t size) const;
 
+  // True when the active Roman table agrees with default rules for this word.
+
   // Generate transliterations.
   void GetTransliterations(transliteration::Transliterations* t13ns) const;
 
@@ -132,7 +152,8 @@ class ComposerData {
 
   // Input mode of IME (e.g. HIRAGANA, HALF_ASCII, etc.)
   transliteration::TransliterationType input_mode_ = transliteration::HIRAGANA;
-
+  bool suppress_language_aware_raw_input_ = false;
+  bool has_shifted_ascii_rescue_context_ = false;
   // Type of the input field to input texts.
   commands::Context::InputFieldType input_field_type_ =
       commands::Context::NORMAL;
@@ -388,6 +409,17 @@ class Composer final {
 
   bool is_new_input() const { return is_new_input_; }
   size_t shifted_sequence_count() const { return shifted_sequence_count_; }
+
+  // Called on explicit return to Japanese from ASCII while preedit exists.
+  // Unlike a Shift-triggered automatic return, this disallows an ASCII rescue
+  // candidate spanning the explicitly selected Japanese input boundary.
+  void SuppressLanguageAwareRawInput() {
+    suppress_language_aware_raw_input_ = true;
+  }
+  bool suppress_language_aware_raw_input() const {
+    return suppress_language_aware_raw_input_;
+  }
+
   bool is_in_shifted_ascii_revert_context() const {
     return is_in_shifted_ascii_revert_context_;
   }
@@ -406,6 +438,7 @@ class Composer final {
   friend class ComposerTestPeer;
 
   bool ProcessCompositionInput(CompositionInput input);
+  void InvalidateShiftedAsciiRescueContextForEdit(size_t position);
 
   // Change input mode temporarily according to the current context and
   // the given input character.
@@ -433,6 +466,12 @@ class Composer final {
   // two or more shifted alphabet keys temporarily enter ASCII mode, and the
   // following unshifted alphabet key returns input to the comeback mode.
   bool is_in_shifted_ascii_revert_context_;
+  // End of the originating prefix in composition-character coordinates.
+  // Unlike the transient revert latch, suffix edits and punctuation do not
+  // reset this provenance. An edit inside the prefix invalidates it.
+  // Zero means there is no tracked shifted ASCII rescue context.
+  size_t shifted_ascii_rescue_prefix_length_ = 0;
+  bool suppress_language_aware_raw_input_ = false;
 
   // The original text for the composition.  The value is usually
   // empty, and used for reverse conversion.
