@@ -58,6 +58,10 @@ class TipUiElementManager {
   ~TipUiElementManager() = default;
 
   ITfUIElement* GetElement(UIElementFlags element) const;
+  // Returns the element registered for |output_generation|, or null.  The
+  // returned reference keeps the element alive across re-entrant TSF calls.
+  wil::com_ptr_nothrow<ITfUIElement> GetElementForGeneration(
+      UIElementFlags element, uint64_t output_generation) const;
   DWORD GetElementId(UIElementFlags element) const;
   HRESULT OnUpdate(TipTextService* text_service, ITfContext* context,
                    TsfFocusSnapshot element_domain,

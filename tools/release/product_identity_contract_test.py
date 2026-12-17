@@ -328,6 +328,24 @@ class ProductIdentityContractTest(unittest.TestCase):
                 "0x" + upstream_guid.split("-")[0] + ",", display_attributes
             )
 
+        # Clause presentation GUIDs added by upstream v1.4.0.  Upstream also
+        # defines a second set under GOOGLE_JAPANESE_INPUT_BUILD, which this
+        # fork never builds; only the Mozkey set must not be reused.
+        for upstream_clause_guid_head in (
+            "0xc343f23c,",
+            "0x396fb7d8,",
+            "0xb18e808d,",
+            "0xe3746377,",
+        ):
+            self.assertNotIn(upstream_clause_guid_head, display_attributes)
+        for fork_clause_guid_head in (
+            "0xb6171125,",
+            "0xc8e79a97,",
+            "0x6556a29b,",
+            "0x376e56f8,",
+        ):
+            self.assertIn(fork_clause_guid_head, display_attributes)
+
         # Renderer window class, callback message and per-user registry state.
         self.assertIn(
             'L"MozkeyIbGConversionStatusWindow"',

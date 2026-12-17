@@ -147,6 +147,16 @@ ITfUIElement* TipUiElementManager::GetElement(UIElementFlags element) const {
   return it->second.element.get();
 }
 
+wil::com_ptr_nothrow<ITfUIElement> TipUiElementManager::GetElementForGeneration(
+    UIElementFlags element, uint64_t output_generation) const {
+  const UiElementMap::const_iterator it = ui_element_map_.find(element);
+  if (it == ui_element_map_.end() ||
+      it->second.output_generation != output_generation) {
+    return nullptr;
+  }
+  return it->second.element;
+}
+
 DWORD TipUiElementManager::GetElementId(UIElementFlags element) const {
   const UiElementMap::const_iterator it = ui_element_map_.find(element);
   if (it == ui_element_map_.end()) {

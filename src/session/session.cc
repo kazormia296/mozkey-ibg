@@ -2557,6 +2557,32 @@ bool Session::IsCancelKeyForCompositionOrConversion(
   return false;
 }
 
+void Session::SetTransliterationPresentationScope(
+    commands::Command* command) const {
+  if (!command->output().has_preedit()) {
+    return;
+  }
+  commands::Output* output = command->mutable_output();
+  commands::Preedit* preedit = output->mutable_preedit();
+  // Snapshots can be reused by deferred presentation. Always recompute scope
+  // from the final state, rather than trusting copied presentation metadata.
+  preedit->clear_transliteration_scope();
+  if (context_->state() != ImeContext::CONVERSION ||
+      !context_->converter().CheckState(EngineConverterInterface::CONVERSION) ||
+      output->live_conversion_pending() || HasDeferredZenzLivePresentation() ||
+      preedit->segment_size() == 0) {
+    return;
+  }
+  if (IsLiveCompositionConversion()) {
+    preedit->set_transliteration_scope(
+        commands::Preedit::TRANSLITERATION_SCOPE_WHOLE);
+  } else if (!output->live_conversion() &&
+             !output->zenz_live_correction_applied()) {
+    preedit->set_transliteration_scope(
+        commands::Preedit::TRANSLITERATION_SCOPE_FOCUSED);
+  }
+}
+
 void Session::MaybeSetUndoStatus(commands::Command* command) const {
   if (HasUndoContext()) {
     command->mutable_output()->mutable_status()->set_undo_available(true);
@@ -2635,6 +2661,7 @@ bool Session::SendCommand(commands::Command* command) {
         LOG(ERROR) << "Unknown mode: " << session_command.composition_mode();
         break;
     }
+    SetTransliterationPresentationScope(command);
     MaybeSetUndoStatus(command);
     AttachGrimodexSessionStatus(command);
     return result;
@@ -2763,6 +2790,7 @@ bool Session::SendCommand(commands::Command* command) {
     ClearZenzLiveCorrectionState();
   }
 
+  SetTransliterationPresentationScope(command);
   MaybeSetUndoStatus(command);
   AttachGrimodexSessionStatus(command);
   return result;
@@ -2947,6 +2975,7 @@ bool Session::SendKey(commands::Command* command) {
     ClearZenzLiveCorrectionState();
   }
 
+  SetTransliterationPresentationScope(command);
   MaybeSetUndoStatus(command);
   AttachGrimodexSessionStatus(command);
   return result;
@@ -3724,6 +3753,37 @@ bool Session::SendKeyCompositionState(commands::Command* command) {
   return ExecuteCommandSequence(command_sequence, command);
 }
 
+namespace {
+
+bool IsTransliterationCommand(keymap::ConversionState::Commands command) {
+  using State = keymap::ConversionState;
+  switch (command) {
+    case State::CONVERT_TO_HIRAGANA:
+    case State::CONVERT_TO_FULL_KATAKANA:
+    case State::CONVERT_TO_HALF_KATAKANA:
+    case State::CONVERT_TO_HALF_WIDTH:
+    case State::CONVERT_TO_FULL_ALPHANUMERIC:
+    case State::CONVERT_TO_HALF_ALPHANUMERIC:
+    case State::SWITCH_KANA_TYPE:
+    case State::DISPLAY_AS_HIRAGANA:
+    case State::DISPLAY_AS_FULL_KATAKANA:
+    case State::DISPLAY_AS_HALF_KATAKANA:
+    case State::TRANSLATE_HALF_WIDTH:
+    case State::TRANSLATE_FULL_ASCII:
+    case State::TRANSLATE_HALF_ASCII:
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+bool Session::IsLiveCompositionConversion() const {
+  return live_conversion_active_ && live_conversion_from_composition_ &&
+         context_->GetConfig().use_live_conversion();
+}
+
 bool Session::SendKeyConversionState(commands::Command* command) {
   keymap::CommandSequence command_sequence;
   const keymap::KeyMapManager* keymap = &context_->GetKeyMapManager();
@@ -3732,9 +3792,7 @@ bool Session::SendKeyConversionState(commands::Command* command) {
   // Manual Zenz can temporarily use the live converter implementation even
   // when use_live_conversion() is false.  Do not equate its internal flag with
   // the user's live-conversion mode.
-  const bool live_keymap_active = live_conversion_active_ &&
-      live_conversion_from_composition_ &&
-      context_->GetConfig().use_live_conversion();
+  const bool live_keymap_active = IsLiveCompositionConversion();
   const bool zenz_visible = HasVisibleZenzLiveCorrection();
   bool specialized_override = false;
   bool result = false;
@@ -3849,6 +3907,15 @@ bool Session::SendKeyConversionState(commands::Command* command) {
   // sequence dispatcher responsible for executing macro continuations.
   // This must precede generic live-conversion promotion/feedback rejection.
   if (key_command == keymap::ConversionState::BACKSPACE) {
+    return ExecuteCommandSequence(command_sequence, command);
+  }
+
+  // Transliteration is a change of script, not rejection of a contextual
+  // candidate. Let the actual command consume the live-composition provenance
+  // before generic promotion discards it. Keep the sequence dispatcher so a
+  // following macro step observes the state produced by transliteration.
+  if (live_keymap_active && !is_prediction &&
+      IsTransliterationCommand(key_command)) {
     return ExecuteCommandSequence(command_sequence, command);
   }
 
@@ -4008,6 +4075,14 @@ bool Session::SendKeyConversionState(commands::Command* command) {
     // promote live conversion back to normal conversion behavior.  When a visible
     // zenz layer exists, plain Space is consumed above to peel off that layer first.
     if (key_command != keymap::ConversionState::INSERT_CHARACTER) {
+      // The live preview has no explicitly selected clause. Its internal
+      // first-clause navigation anchor must not make the first left movement
+      // wrap to the tail. Resolve only this initial command as a first-clause
+      // selection; subsequent macro steps retain ordinary cyclic movement.
+      if (live_keymap_active && !is_prediction &&
+          key_command == keymap::ConversionState::SEGMENT_FOCUS_LEFT) {
+        command_sequence.front() = "SegmentFocusFirst";
+      }
       if (key_command != keymap::ConversionState::COMMIT) {
         if (key_command == keymap::ConversionState::CANCEL ||
             key_command == keymap::ConversionState::CANCEL_AND_IME_OFF ||
@@ -4901,7 +4976,8 @@ bool Session::MaybeSelectCandidate(commands::Command* command) {
   // TODO(komatsu): Support non ASCII characters such as Unicode and
   // special keys.
   const char shortcut = static_cast<char>(normalized_keyevent.key_code());
-  return context_->mutable_converter()->CandidateMoveToShortcut(shortcut);
+  return context_->mutable_converter()->CandidateMoveToShortcut(
+      shortcut, command->input().context().app_owned_candidate_page_size());
 }
 
 void Session::CancelPendingLiveConversion() {
@@ -5273,6 +5349,16 @@ bool Session::MaybeStartLiveConversionInternal(
 
   if (command->output().has_preedit()) {
     live_conversion_preedit_output_ = command->output().preedit();
+    // Tag the cached Mozc clauses, not the raw suffix of a later pending
+    // preview. Provenance travels with each copied segment, including when
+    // deferred Zenz presentation salvages only a safe Mozc prefix.
+    for (auto& segment : *live_conversion_preedit_output_.mutable_segment()) {
+      if (!segment.is_pending_roman() &&
+          (segment.annotation() == commands::Preedit::Segment::UNDERLINE ||
+           segment.annotation() == commands::Preedit::Segment::HIGHLIGHT)) {
+        segment.set_is_stable_mozc_clause(true);
+      }
+    }
 
     std::string unused_key;
     ExtractPreeditKeyAndValue(command->output().preedit(),
@@ -5639,9 +5725,9 @@ bool Session::OutputPendingLiveConversionWithPresentation(
   commands::Preedit* preedit = output->mutable_preedit();
   preedit->Clear();
 
-  // Reuse the exact segment structure and annotations from the presentation
-  // that proved this prefix. This avoids flickering between UNDERLINE and
-  // HIGHLIGHT display attributes.
+  // Reuse the exact segment structure, annotations and display provenance
+  // from the presentation that proved this prefix. The new suffix below
+  // deliberately has no stable Mozc clause marker.
   for (int i = 0; i < stable_preedit_output->segment_size(); ++i) {
     *preedit->add_segment() = stable_preedit_output->segment(i);
   }
@@ -9550,7 +9636,43 @@ bool Session::InsertCharacter(commands::Command* command) {
     return false;
   }
 
-  const commands::KeyEvent& key = command->input().key();
+  // Keymap dispatch uses the original event. The effective insertion mode
+  // chooses the mapping; the original character still drives mode transitions.
+  const commands::KeyEvent& original_key = command->input().key();
+  commands::KeyEvent mapped_key;
+  const commands::KeyEvent* insertion_key = &original_key;
+  char mode_switch_character = '\0';
+  const auto& layout_config = context_->GetConfig();
+  if (layout_config.enable_simple_logical_layout() &&
+      command->input().type() == commands::Input::SEND_KEY &&
+      context_->GetRequest().special_romanji_table() ==
+          commands::Request::DEFAULT_TABLE &&
+      !context_->GetRequest().mixed_conversion() &&
+      context_->composer().GetInputFieldType() == commands::Context::NORMAL &&
+      (!command->input().has_context() ||
+       !command->input().context().has_input_field_type() ||
+       command->input().context().input_field_type() ==
+           commands::Context::NORMAL) &&
+      (!original_key.has_mode() || original_key.mode() != commands::DIRECT)) {
+    const uint32_t code =
+        context_->key_event_transformer().MapSimpleLogicalLayoutKeyCode(
+            original_key);
+    // No mode prediction for unchanged or unsupported keys. Only Japanese
+    // Roman input is mapped; ASCII modes keep the original event and text.
+    if (code != original_key.key_code()) {
+      const auto mode =
+          context_->composer().GetInputModeForAsciiKeyEvent(original_key);
+      if (mode == transliteration::HIRAGANA ||
+          mode == transliteration::FULL_KATAKANA ||
+          mode == transliteration::HALF_KATAKANA) {
+        mapped_key = original_key;
+        mapped_key.set_key_code(code);
+        insertion_key = &mapped_key;
+        mode_switch_character = static_cast<char>(original_key.key_code());
+      }
+    }
+  }
+  const commands::KeyEvent& key = *insertion_key;
 
   // A cancel-to-composition Zenz comparison normally treats the next inserted
   // character as continued editing and neutralizes it. A configured
@@ -9629,7 +9751,8 @@ bool Session::InsertCharacter(commands::Command* command) {
     }
 
     ClearPendingRerankedPreeditCommitAfterConvertCancel();
-    context_->mutable_composer()->InsertCharacterKeyEvent(key);
+    context_->mutable_composer()->InsertCharacterKeyEvent(
+        key, mode_switch_character);
     CommitCompositionDirectly(command);
     ClearUndoContext();  // UndoContext must be invalidated.
     return true;
@@ -9644,7 +9767,8 @@ bool Session::InsertCharacter(commands::Command* command) {
   if (live_conversion_pending_ &&
       CanDirectCommitPendingLiveConversionBeforeInsert(key)) {
     const composer::Composer composer_before_insert = context_->composer();
-    context_->mutable_composer()->InsertCharacterKeyEvent(key);
+    context_->mutable_composer()->InsertCharacterKeyEvent(
+        key, mode_switch_character);
     ClearUndoContext();
 
     if (CanDirectCommitAfterPunctuation(key)) {
@@ -9691,7 +9815,7 @@ bool Session::InsertCharacter(commands::Command* command) {
       context_->state() == ImeContext::CONVERSION &&
       !is_direct_commit_from_conversion &&
       !ShouldCommitLiveConversionBeforeShiftAsciiInput(
-          config, context_->composer(), key)) {
+          config, context_->composer(), original_key)) {
     bool committed = false;
     if (HasVisibleZenzLiveCorrection()) {
       committed = CommitZenzLiveCorrectionResult(command);
@@ -9709,7 +9833,8 @@ bool Session::InsertCharacter(commands::Command* command) {
     }
     RefreshClientContextAfterCommitForNextInput(*command);
     if (key.input_style() == commands::KeyEvent::DIRECT_INPUT) {
-      context_->mutable_composer()->InsertCharacterKeyEvent(key);
+      context_->mutable_composer()->InsertCharacterKeyEvent(
+          key, mode_switch_character);
       ClearUndoContext();
       CommitCompositionDirectly(command);
       return true;
@@ -9740,7 +9865,7 @@ bool Session::InsertCharacter(commands::Command* command) {
 
   if ((live_conversion_active_ || live_conversion_pending_) &&
       ShouldCommitLiveConversionBeforeShiftAsciiInput(
-          context_->GetConfig(), context_->composer(), key)) {
+          context_->GetConfig(), context_->composer(), original_key)) {
     ClearPendingRerankedPreeditCommitAfterConvertCancel();
     if (had_visible_zenz_correction) {
       CommitZenzLiveCorrectionResult(command);
@@ -9767,7 +9892,8 @@ bool Session::InsertCharacter(commands::Command* command) {
     }
 
     RefreshClientContextAfterCommitForNextInput(*command);
-    context_->mutable_composer()->InsertCharacterKeyEvent(key);
+    context_->mutable_composer()->InsertCharacterKeyEvent(
+        key, mode_switch_character);
     ClearUndoContext();
     SetSessionState(ImeContext::COMPOSITION, context_.get());
     OutputComposition(command);
@@ -9794,7 +9920,8 @@ bool Session::InsertCharacter(commands::Command* command) {
       IsPendingRomanSuggestionHoldKey(key)) {
     composer::Composer composer_after_insert_for_suggestion =
         context_->composer();
-    composer_after_insert_for_suggestion.InsertCharacterKeyEvent(key);
+    composer_after_insert_for_suggestion.InsertCharacterKeyEvent(
+        key, mode_switch_character);
 
     // Shift-triggered temporary alphanumeric input also stores its raw ASCII
     // sequence in CharChunk::pending_.  That state is not unresolved Roman
@@ -9943,14 +10070,16 @@ bool Session::InsertCharacter(commands::Command* command) {
       // Do ClearUndoContext() because it is a direct input.
       ClearPendingRerankedPreeditCommitAfterConvertCancel();
       ClearUndoContext();
-      context_->mutable_composer()->InsertCharacterKeyEvent(key);
+      context_->mutable_composer()->InsertCharacterKeyEvent(
+          key, mode_switch_character);
       CommitCompositionDirectly(command);
       return true;
     }
   }
 
   const composer::Composer composer_before_insert = context_->composer();
-  context_->mutable_composer()->InsertCharacterKeyEvent(key);
+  context_->mutable_composer()->InsertCharacterKeyEvent(
+      key, mode_switch_character);
   ClearUndoContext();
 
   if (!was_live_conversion && !live_conversion_pending_ &&
@@ -11122,6 +11251,63 @@ bool Session::AttachCachedLiveConversionSuggestionCandidateWindow(
   return true;
 }
 
+bool Session::PrepareLiveCompositionTransliteration() {
+  if (context_->state() != ImeContext::CONVERSION ||
+      !IsLiveCompositionConversion() ||
+      !context_->converter().CheckState(EngineConverterInterface::CONVERSION)) {
+    return false;
+  }
+
+  // The user's action is orthographic, not a judgment on Zenz's contextual
+  // choice. Drop only an uncommitted comparison, never roll back an unrelated
+  // committed observation here.
+  if (pending_zenz_feedback_.pending &&
+      pending_zenz_feedback_.action ==
+          PendingZenzFeedback::Action::kCompareFinalCommit &&
+      !pending_zenz_feedback_.has_final_committed_value) {
+    DiscardPendingZenzFeedback("transliteration_of_live_composition");
+  }
+  ClearPendingRerankedPreeditCommitAfterConvertCancel();
+  ClearLiveConversionState();
+
+  // Reuse the existing composition-wide transliteration path, including the
+  // composer's original roman input and initial ASCII case semantics. Do not
+  // call ConvertCancel(): that is a user-visible cancellation/learning action.
+  context_->mutable_converter()->Cancel();
+  SetSessionState(ImeContext::COMPOSITION, context_.get());
+  return true;
+}
+
+bool Session::FinishTransliteration(commands::Command* command, bool converted,
+                                    bool from_live_composition) {
+  if (from_live_composition) {
+    std::vector<std::string> keys;
+    if (!converted ||
+        !context_->converter().GetConversionSegmentKeys(&keys) ||
+        keys.size() != 1) {
+      // The existing whole-preedit path may fail to merge segments (e.g. a
+      // resize limit). Never silently expose a first-clause-only conversion.
+      // Return the original reading and leave the composer available to edit.
+      LOG(WARNING) << "Whole live-composition transliteration failed";
+      if (context_->converter().CheckState(
+              EngineConverterInterface::CONVERSION |
+              EngineConverterInterface::PREDICTION |
+              EngineConverterInterface::SUGGESTION)) {
+        context_->mutable_converter()->Cancel();
+      }
+      OutputComposition(command);
+      return true;
+    }
+  }
+  if (!converted) {
+    return false;
+  }
+  CancelPendingLiveConversion();
+  SetSessionState(ImeContext::CONVERSION, context_.get());
+  Output(command);
+  return true;
+}
+
 bool Session::ConvertToTransliteration(
     commands::Command* command,
     const transliteration::TransliterationType type) {
@@ -11131,15 +11317,11 @@ bool Session::ConvertToTransliteration(
   }
   command->mutable_output()->set_consumed(true);
 
-  if (!context_->mutable_converter()->ConvertToTransliteration(
-          context_->composer(), type)) {
-    return false;
-  }
-  // An explicit transliteration supersedes the delayed live-conversion view.
-  CancelPendingLiveConversion();
-  SetSessionState(ImeContext::CONVERSION, context_.get());
-  Output(command);
-  return true;
+  const bool from_live_composition = PrepareLiveCompositionTransliteration();
+  const bool converted =
+      context_->mutable_converter()->ConvertToTransliteration(
+          context_->composer(), type);
+  return FinishTransliteration(command, converted, from_live_composition);
 }
 
 bool Session::ConvertToHiragana(commands::Command* command) {
@@ -11169,13 +11351,10 @@ bool Session::SwitchKanaType(commands::Command* command) {
   }
   command->mutable_output()->set_consumed(true);
 
-  if (!context_->mutable_converter()->SwitchKanaType(context_->composer())) {
-    return false;
-  }
-  CancelPendingLiveConversion();
-  SetSessionState(ImeContext::CONVERSION, context_.get());
-  Output(command);
-  return true;
+  const bool from_live_composition = PrepareLiveCompositionTransliteration();
+  const bool converted =
+      context_->mutable_converter()->SwitchKanaType(context_->composer());
+  return FinishTransliteration(command, converted, from_live_composition);
 }
 
 bool Session::DisplayAsHiragana(commands::Command* command) {
@@ -11364,14 +11543,10 @@ bool Session::ConvertToHalfWidth(commands::Command* command) {
   }
   command->mutable_output()->set_consumed(true);
 
-  if (!context_->mutable_converter()->ConvertToHalfWidth(
-          context_->composer())) {
-    return false;
-  }
-  CancelPendingLiveConversion();
-  SetSessionState(ImeContext::CONVERSION, context_.get());
-  Output(command);
-  return true;
+  const bool from_live_composition = PrepareLiveCompositionTransliteration();
+  const bool converted =
+      context_->mutable_converter()->ConvertToHalfWidth(context_->composer());
+  return FinishTransliteration(command, converted, from_live_composition);
 }
 
 bool Session::TranslateHalfWidth(commands::Command* command) {

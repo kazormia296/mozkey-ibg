@@ -56,6 +56,7 @@
 #include "win32/tip/tip_inprocess_renderer.h"
 #include "win32/tip/tip_private_context.h"
 #include "win32/tip/tip_range_util.h"
+#include "win32/tip/tip_status.h"
 #include "win32/tip/tip_text_service.h"
 #include "win32/tip/tip_thread_context.h"
 #include "win32/tip/tip_ui_element_manager.h"
@@ -450,9 +451,17 @@ WritingDirection InferCompositionWritingDirectionFromGeometry(
 // IMM32-based client. Ideally we'd better to define new field for TSF Mozc
 // into which the result of ITfContextView::GetTextExt is stored.
 // TODO(yukawa): Replace FillCharPosition with new one designed for TSF.
-bool FillCharPosition(TipPrivateContext* private_context, ITfContext* context,
+//
+// |output| is the output this update renders.  It must be passed explicitly
+// instead of being read from |private_context|, because the on-focus indicator
+// asks for caret geometry while |private_context| still holds output of a
+// previous focus domain; the caller passes an empty output in that case.
+bool FillCharPosition(TipPrivateContext* private_context,
+                      const commands::Output& output, ITfContext* context,
                       TfEditCookie read_cookie, bool has_composition,
-                      RendererCommand* command, bool* no_layout) {
+                      RendererCommand* command, bool* no_layout,
+                      bool* usable_focus_geometry) {
+  *usable_focus_geometry = false;
   if (private_context == nullptr || command == nullptr) {
     return false;
   }
@@ -484,7 +493,6 @@ bool FillCharPosition(TipPrivateContext* private_context, ITfContext* context,
     return false;
   }
 
-  const commands::Output& output = private_context->last_output();
   LONG shifted = 0;
   if (FAILED(target_range->Collapse(read_cookie, TF_ANCHOR_START))) {
     return false;
@@ -629,6 +637,17 @@ bool FillCharPosition(TipPrivateContext* private_context, ITfContext* context,
   area->set_right(document_rect.right);
   area->set_bottom(document_rect.bottom);
 
+  // A clipped range may still have a visible rectangle (e.g. an address
+  // bar with horizontally scrolled text). Require positive area in that
+  // case; keep the existing line-height and window checks for all ranges.
+  const bool has_visible_area = text_rect.right > text_rect.left &&
+                                text_rect.bottom > text_rect.top;
+  *usable_focus_geometry = (!clipped || has_visible_area) &&
+      (vertical_writing ? text_rect.right > text_rect.left
+                        : text_rect.bottom > text_rect.top) &&
+      text_rect.right >= text_rect.left && text_rect.bottom >= text_rect.top &&
+      target_window != nullptr && ::IsWindow(target_window);
+
   if ((output.live_conversion() || output.pre_live_conversion_reading()) &&
       output.has_preedit()) {
     FillRubyPreeditRectangleFromGuiCaret(target_window, text_rect,
@@ -636,6 +655,41 @@ bool FillCharPosition(TipPrivateContext* private_context, ITfContext* context,
   }
 
   return true;
+}
+
+// Returns true when |context| is both the top and the base context of the
+// document that currently has TSF focus on a focused thread.  The calls below
+// can reenter this text service, so callers must revalidate their focus
+// snapshot afterwards.
+bool IsCurrentInputContext(TipTextService* text_service, ITfContext* context) {
+  wil::com_ptr_nothrow<ITfThreadMgr> manager =
+      text_service->GetThreadManager();
+  BOOL focused = FALSE;
+  if (!manager || FAILED(manager->IsThreadFocus(&focused)) || !focused) {
+    return false;
+  }
+  wil::com_ptr_nothrow<ITfDocumentMgr> document;
+  wil::com_ptr_nothrow<ITfContext> current;
+  wil::com_ptr_nothrow<ITfContext> base;
+  return SUCCEEDED(manager->GetFocus(&document)) && document &&
+         SUCCEEDED(document->GetTop(&current)) && current.get() == context &&
+         SUCCEEDED(document->GetBase(&base)) && base.get() == context;
+}
+
+// While an on-focus indicator is pending or visible, UI updates for any other
+// context must not move or hide it.  A missing thread context is left to the
+// focus-snapshot checks of the callers, which already reject it.
+bool IgnoreStaleFocusIndicatorUpdate(TipTextService* text_service,
+                                     ITfContext* context) {
+  const std::shared_ptr<TipThreadContext> thread =
+      text_service->GetThreadContextLease();
+  if (!thread) {
+    return false;
+  }
+  const TipInputModeManager* manager = thread->GetInputModeManager();
+  return (manager->HasPendingFocusIndicatorRequest(::GetTickCount64()) ||
+          manager->IsFocusIndicatorVisible()) &&
+         !IsCurrentInputContext(text_service, context);
 }
 
 bool UpdateCommand(TipTextService* text_service, ITfContext* context,
@@ -721,21 +775,88 @@ bool UpdateCommand(TipTextService* text_service, ITfContext* context,
   if (!is_current_output()) {
     return false;
   }
-  FillCharPosition(private_context.get(), context, read_cookie,
-                   command->output().has_preedit(), command, no_layout);
+  TipInputModeManager* input_mode_manager =
+      thread_context->GetInputModeManager();
+  input_mode_manager->ExpireFocusIndicator(::GetTickCount64());
+  // |private_context| is null until this focus domain has produced output, so
+  // that stale output is never rendered or used for geometry.  Upstream's
+  // on-focus indicator has to appear exactly in that state, so borrow the
+  // bound context for it: only its input behavior is read, the geometry below
+  // is computed from the (empty) command output, and only while a focus
+  // indicator is requested or shown.
+  TipPrivateContext* indicator_context = private_context.get();
+  if (indicator_context == nullptr && bound_private_context != nullptr) {
+    const auto& focus_behavior = bound_private_context->input_behavior();
+    if (focus_behavior.use_mode_indicator &&
+        focus_behavior.use_mode_indicator_on_focus &&
+        (input_mode_manager->HasReadyFocusIndicatorRequest(
+             ::GetTickCount64()) ||
+         input_mode_manager->IsFocusIndicatorVisible())) {
+      indicator_context = bound_private_context.get();
+    }
+  }
+  bool usable_focus_geometry = false;
+  FillCharPosition(indicator_context, command->output(), context, read_cookie,
+                   command->output().has_preedit(), command, no_layout,
+                   &usable_focus_geometry);
   if (!is_current_output()) {
     return false;
   }
 
-  if (private_context != nullptr) {
+  if (indicator_context != nullptr) {
     if (text_service->GetThreadContextLease().get() !=
         thread_context.get()) {
       return false;
     }
-    const TipInputModeManager* input_mode_manager =
-        thread_context->GetInputModeManager();
-    if (private_context->input_behavior().use_mode_indicator &&
-        input_mode_manager->IsIndicatorVisible()) {
+    const auto& behavior = indicator_context->input_behavior();
+    // IsCurrentInputContext and the status queries call into TSF and can
+    // reenter this text service, so the renderer domain is rechecked after
+    // each of them.
+    if (behavior.use_mode_indicator && behavior.use_mode_indicator_on_focus &&
+        input_mode_manager->HasReadyFocusIndicatorRequest(
+            ::GetTickCount64())) {
+      const bool current_input_context =
+          IsCurrentInputContext(text_service, context);
+      if (!is_current_output()) {
+        return false;
+      }
+      if (current_input_context) {
+        TF_STATUS status = {};
+        const bool unavailable =
+            TipStatus::IsDisabledContext(context) ||
+            TipStatus::IsEmptyContext(context) ||
+            (SUCCEEDED(context->GetStatus(&status)) &&
+             (status.dwDynamicFlags & TF_SD_READONLY) != 0) ||
+            command->output().has_preedit();
+        if (!is_current_output()) {
+          return false;
+        }
+        if (unavailable) {
+          input_mode_manager->CancelFocusIndicatorRequest();
+        } else if (usable_focus_geometry) {
+          input_mode_manager->ShowPendingFocusIndicator(::GetTickCount64());
+        }
+      }
+    }
+    bool show_indicator = behavior.use_mode_indicator &&
+                          input_mode_manager->IsIndicatorVisible();
+    if (show_indicator && input_mode_manager->IsFocusIndicatorVisible()) {
+      show_indicator = usable_focus_geometry &&
+                       IsCurrentInputContext(text_service, context);
+      if (!is_current_output()) {
+        return false;
+      }
+    } else if (private_context == nullptr) {
+      // Without output for this focus domain only the on-focus indicator may
+      // be shown; every other indicator keeps waiting for current output.
+      show_indicator = false;
+    }
+    if (show_indicator) {
+      if (!command->has_output()) {
+        // The renderer expects an output on every visible update.  It stays
+        // empty here because last_output belongs to another focus domain.
+        command->mutable_output();
+      }
       command->set_visible(true);
       IndicatorInfo* info = app_info->mutable_indicator_info();
       info->mutable_status()->set_activated(
@@ -804,6 +925,9 @@ class UpdateUiEditSessionImpl final : public TipComImplements<ITfEditSession> {
     if (!IsTsfContextFocusedForSnapshot(text_service_.get(), context_.get(),
                                         renderer_domain_,
                                         /*require_nonsecure=*/true)) {
+      return S_OK;
+    }
+    if (IgnoreStaleFocusIndicatorUpdate(text_service_.get(), context_.get())) {
       return S_OK;
     }
     RendererCommand command;
@@ -949,6 +1073,9 @@ bool TipUiHandlerConventional::Update(TipTextService* text_service,
       .focus_epoch = output_focus_epoch,
       .focus_revision = output_focus_revision,
   };
+  if (IgnoreStaleFocusIndicatorUpdate(text_service, context)) {
+    return true;
+  }
   RendererCommand command;
   bool no_layout = false;
   uint64_t output_generation = 0;

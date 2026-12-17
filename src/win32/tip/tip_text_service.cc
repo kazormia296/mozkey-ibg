@@ -41,6 +41,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <string>
@@ -140,6 +141,15 @@ volatile DWORD g_tls_index = TLS_OUT_OF_INDEXES;
 
 constexpr UINT kUpdateUIMessage = WM_USER;
 constexpr UINT_PTR kDelayedSessionCommandTimerId = 1;
+constexpr UINT_PTR kFocusIndicatorMouseTimerId = kDelayedSessionCommandTimerId + 1;
+constexpr UINT_PTR kFirstDynamicTimerId = kFocusIndicatorMouseTimerId + 1;
+constexpr UINT kFocusIndicatorMousePollMs = 32;
+
+bool IsPrimaryMouseButtonDown() {
+  // GetAsyncKeyState uses physical buttons, even when Windows swaps them.
+  const int button = ::GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+  return (::GetAsyncKeyState(button) & 0x8000) != 0;
+}
 
 // This flag is available in Windows SDK 8.0 and later. Keep the fallback
 // value used by upstream Mozc so older SDK headers can still build the TIP.
@@ -198,7 +208,8 @@ bool NeedsRendererUpdateOnLayoutChange(TipTextService* text_service,
   }
 
   return private_context->input_behavior().use_mode_indicator &&
-         input_mode_manager->IsIndicatorVisible();
+         (input_mode_manager->IsIndicatorVisible() ||
+          input_mode_manager->HasReadyFocusIndicatorRequest(::GetTickCount64()));
 }
 
 #ifdef GOOGLE_JAPANESE_INPUT_BUILD
@@ -662,6 +673,7 @@ class TipTextServiceImpl
     // Release the client ID who communicates with this IME.
     client_id_ = TF_CLIENTID_NULL;
 
+    ResetFocusIndicator();
     // Release the ITfThreadMgr object who owns this object.
     thread_mgr_.reset();
 
@@ -947,6 +959,16 @@ class TipTextServiceImpl
     } else if (::IsEqualGUID(guid, TipDisplayAttributePendingRoman::guid())) {
       *attribute = MakeComPtr<TipDisplayAttributePendingRoman>().detach();
     } else {
+      for (bool whole : {false, true}) {
+        for (bool alternate : {false, true}) {
+          if (::IsEqualGUID(guid,
+                            TipDisplayAttributeClause::guid(whole, alternate))) {
+            *attribute = MakeComPtr<TipDisplayAttributeClause>(whole, alternate)
+                             .detach();
+            return S_OK;
+          }
+        }
+      }
       *attribute = nullptr;
       return E_INVALIDARG;
     }
@@ -963,6 +985,9 @@ class TipTextServiceImpl
   }
   STDMETHODIMP
   OnUninitDocumentMgr(ITfDocumentMgr* document) override {
+    if (focus_indicator_document_.get() == document) {
+      ResetFocusIndicator();
+    }
     // Usually |document| no longer has any context here: all the contexts are
     // likely to be destroyed through ITfThreadMgrEventSink::OnPushContext.
     // We enumerate remaining contexts just in case.
@@ -1003,7 +1028,19 @@ class TipTextServiceImpl
     return S_OK;
   }
   STDMETHODIMP OnSetFocus(ITfDocumentMgr* focused,
-                          ITfDocumentMgr* /*previous*/) override {
+                          ITfDocumentMgr* previous) override {
+    // A logical focus notification is evidence of a potential new input
+    // target even when a host reuses the same document manager. Coalesce
+    // only a duplicate notification while that request is still pending.
+    // This only updates indicator bookkeeping, so it also runs while
+    // callbacks are suspended; the later resync arms a new request.
+    if (TipThreadContext* indicator_thread_context = GetThreadContext();
+        focused != previous || focused != focus_indicator_document_.get() ||
+        indicator_thread_context == nullptr ||
+        !indicator_thread_context->GetInputModeManager()
+             ->HasPendingFocusIndicatorRequest(::GetTickCount64())) {
+      ResetFocusIndicator();
+    }
     if (callback_suspension_depth_ > 0) {
       RecordSuspendedContextTransition();
       return S_OK;
@@ -1131,6 +1168,9 @@ class TipTextServiceImpl
     return OnDocumentMgrChanged(focused_document.get(), transition_domain);
   }
   STDMETHODIMP OnPopContext(ITfContext* context) override {
+    if (focus_indicator_context_.get() == context) {
+      ResetFocusIndicator();
+    }
     if (callback_suspension_depth_ > 0) {
       QueueSuspendedContextLifecycleEvent(/*is_push=*/false, context);
       return S_OK;
@@ -1302,13 +1342,19 @@ class TipTextServiceImpl
       return S_OK;
     }
     if (!document_manager) {
+      ResetFocusIndicator();
       return S_OK;
     }
+    // OnDocumentMgrChanged() arms the focus indicator and schedules the
+    // asynchronous focus read for the regained thread focus.
     return OnDocumentMgrChanged(document_manager.get(), transition_domain);
   }
   STDMETHODIMP OnKillThreadFocus() override {
     ++thread_focus_callback_generation_;
     thread_has_focus_ = false;
+    // The focus revision is advanced below, which also retires any pending
+    // asynchronous focus read that would have shown the indicator.
+    ResetFocusIndicator();
     if (callback_suspension_depth_ > 0) {
       RecordSuspendedContextTransition();
       return S_OK;
@@ -1346,8 +1392,30 @@ class TipTextServiceImpl
   // ITfTextEditSink
   STDMETHODIMP OnEndEdit(ITfContext* context, TfEditCookie edit_cookie,
                          ITfEditRecord* edit_record) override {
-    return TipEditSessionImpl::OnEndEdit(this, context, edit_cookie,
-                                         edit_record);
+    const HRESULT result = TipEditSessionImpl::OnEndEdit(
+        this, context, edit_cookie, edit_record);
+    if (FAILED(result)) {
+      return result;
+    }
+    ObservePointerSelectionForFocusIndicator(context, edit_record);
+    // Some hosts finish their first selection after the focus read. Retry
+    // a ready request; the pointer-associated path waits for mouse release.
+    const std::shared_ptr<TipThreadContext> thread_context =
+        GetThreadContextLease();
+    if (thread_context != nullptr &&
+        thread_context->GetInputModeManager()->HasReadyFocusIndicatorRequest(
+            ::GetTickCount64())) {
+      // Fork: render only for the input domain this context is focused in.
+      const TsfFocusSnapshot indicator_domain =
+          CaptureTsfFocusSnapshot(thread_context.get());
+      if (IsTsfContextFocusedForSnapshot(this, context, indicator_domain,
+                                         /*require_nonsecure=*/false)) {
+        TipEditSessionImpl::UpdateUI(this, context, edit_cookie,
+                                     indicator_domain.focus_epoch,
+                                     indicator_domain.focus_revision);
+      }
+    }
+    return result;
   }
 
   STDMETHODIMP
@@ -1365,6 +1433,12 @@ class TipTextServiceImpl
   STDMETHODIMP OnSetFocus(BOOL foreground) override { return S_OK; }
   STDMETHODIMP OnTestKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam,
                              BOOL* eaten) override {
+    if (GetThreadContext() != nullptr) {
+      GetThreadContext()->GetInputModeManager()->RecordInputIndicatorActivity(
+          ::GetTickCount64());
+      GetThreadContext()->GetInputModeManager()->CancelFocusIndicatorRequest();
+    }
+    StopFocusIndicatorMouseTimer();
     BOOL dummy_eaten = FALSE;
     if (eaten == nullptr) {
       eaten = &dummy_eaten;
@@ -1387,6 +1461,12 @@ class TipTextServiceImpl
   }
   STDMETHODIMP OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam,
                          BOOL* eaten) override {
+    if (GetThreadContext() != nullptr) {
+      GetThreadContext()->GetInputModeManager()->RecordInputIndicatorActivity(
+          ::GetTickCount64());
+      GetThreadContext()->GetInputModeManager()->CancelFocusIndicatorRequest();
+    }
+    StopFocusIndicatorMouseTimer();
     BOOL dummy_eaten = FALSE;
     if (eaten == nullptr) {
       eaten = &dummy_eaten;
@@ -1405,6 +1485,12 @@ class TipTextServiceImpl
   }
   STDMETHODIMP OnPreservedKey(ITfContext* context, REFGUID guid,
                               BOOL* eaten) override {
+    if (GetThreadContext() != nullptr) {
+      GetThreadContext()->GetInputModeManager()->RecordInputIndicatorActivity(
+          ::GetTickCount64());
+      GetThreadContext()->GetInputModeManager()->CancelFocusIndicatorRequest();
+    }
+    StopFocusIndicatorMouseTimer();
     HRESULT result = S_OK;
     BOOL dummy_eaten = FALSE;
     if (eaten == nullptr) {
@@ -1550,6 +1636,9 @@ class TipTextServiceImpl
   TfGuidAtom zenz_live_correction_attribute() const override {
     return zenz_live_correction_attribute_;
   }
+  TfGuidAtom clause_attribute(bool whole, bool alternate) const override {
+    return clause_attributes_[whole][alternate];
+  }
   TfGuidAtom pending_roman_attribute() const override {
     return pending_roman_attribute_;
   }
@@ -1689,11 +1778,10 @@ class TipTextServiceImpl
       return;
     }
     UINT_PTR id = next_delayed_session_timer_id_++;
-    if (next_delayed_session_timer_id_ < kDelayedSessionCommandTimerId + 1) {
-      next_delayed_session_timer_id_ = kDelayedSessionCommandTimerId + 1;
+    if (next_delayed_session_timer_id_ < kFirstDynamicTimerId) {
+      next_delayed_session_timer_id_ = kFirstDynamicTimerId;
     }
-    while (delayed_session_commands_.contains(id) || id == 0 ||
-           id == kDelayedSessionCommandTimerId) {
+    while (delayed_session_commands_.contains(id) || id < kFirstDynamicTimerId) {
       id = next_delayed_session_timer_id_++;
     }
     PendingDelayedSessionCommand pending;
@@ -1745,6 +1833,172 @@ class TipTextServiceImpl
       return nullptr;
     }
     return static_cast<TipTextServiceImpl*>(::TlsGetValue(g_tls_index));
+  }
+
+  void StopFocusIndicatorMouseTimer() {
+    if (focus_indicator_mouse_timer_active_) {
+      ::KillTimer(task_window_handle_, kFocusIndicatorMouseTimerId);
+      focus_indicator_mouse_timer_active_ = false;
+    }
+  }
+
+  void ResetFocusIndicator() {
+    StopFocusIndicatorMouseTimer();
+    focus_indicator_context_.reset();
+    focus_indicator_document_.reset();
+    if (GetThreadContext() != nullptr) {
+      GetThreadContext()->GetInputModeManager()->ResetFocusIndicator();
+    }
+  }
+
+  bool PrepareFocusIndicator(ITfDocumentMgr* document_mgr) {
+    // Fork: the TSF calls below can re-enter this service.  Hold this
+    // activation's thread context and thread manager across them and stop as
+    // soon as the activation is no longer current.
+    const std::shared_ptr<TipThreadContext> thread_context =
+        GetThreadContextLease();
+    wil::com_ptr_nothrow<ITfThreadMgr> thread_manager = thread_mgr_;
+    if (document_mgr == nullptr || !thread_context || !thread_manager) {
+      ResetFocusIndicator();
+      return false;
+    }
+    BOOL thread_focus = FALSE;
+    if (FAILED(thread_manager->IsThreadFocus(&thread_focus)) ||
+        !thread_focus || !IsCurrentActivation(thread_context)) {
+      ResetFocusIndicator();
+      return false;
+    }
+    wil::com_ptr_nothrow<ITfContext> context;
+    wil::com_ptr_nothrow<ITfContext> top;
+    if (FAILED(document_mgr->GetBase(&context)) || !context ||
+        FAILED(document_mgr->GetTop(&top)) || top.get() != context.get() ||
+        !IsCurrentActivation(thread_context)) {
+      ResetFocusIndicator();
+      return false;
+    }
+    const std::shared_ptr<TipPrivateContext> private_context =
+        GetPrivateContext(context.get());
+    if (private_context == nullptr ||
+        !private_context->input_behavior().use_mode_indicator ||
+        !private_context->input_behavior().use_mode_indicator_on_focus ||
+        !IsFocusIndicatorEditable(context.get()) ||
+        !IsCurrentActivation(thread_context)) {
+      ResetFocusIndicator();
+      return false;
+    }
+    if (focus_indicator_document_.get() == document_mgr &&
+        focus_indicator_context_.get() == context.get()) {
+      // The logical and thread-focus notifications may describe the same gain.
+      // This is only a duplicate-notification check, not a text-field identity.
+      return false;
+    }
+    ResetFocusIndicator();
+    focus_indicator_document_ = document_mgr;
+    focus_indicator_context_ = context;
+    thread_context->GetInputModeManager()->BeginFocusIndicatorRequest(
+        ::GetTickCount64(), IsPrimaryMouseButtonDown());
+    StartFocusIndicatorMouseTimer();
+    return true;
+  }
+
+  void StartFocusIndicatorMouseTimer() {
+    TipThreadContext* thread_context = GetThreadContext();
+    if (thread_context == nullptr) {
+      return;
+    }
+    auto* manager = thread_context->GetInputModeManager();
+    if (!manager->IsFocusIndicatorWaitingForMouseRelease()) {
+      return;
+    }
+    // Only an armed request owns this timer; never poll while idle.
+    if (!::IsWindow(task_window_handle_) ||
+        ::SetTimer(task_window_handle_, kFocusIndicatorMouseTimerId,
+                   kFocusIndicatorMousePollMs, nullptr) == 0) {
+      manager->CancelFocusIndicatorRequest();
+      StopFocusIndicatorMouseTimer();
+      return;
+    }
+    focus_indicator_mouse_timer_active_ = true;
+  }
+
+  static bool IsFocusIndicatorEditable(ITfContext* context) {
+    if (context == nullptr || TipStatus::IsDisabledContext(context) ||
+        TipStatus::IsEmptyContext(context)) {
+      return false;
+    }
+    TF_STATUS status = {};
+    return FAILED(context->GetStatus(&status)) ||
+           (status.dwDynamicFlags & TF_SD_READONLY) == 0;
+  }
+
+  void ObservePointerSelectionForFocusIndicator(ITfContext* context,
+                                                ITfEditRecord* edit_record) {
+    // Fork: see PrepareFocusIndicator() for why the lease is held.
+    const std::shared_ptr<TipThreadContext> thread_context =
+        GetThreadContextLease();
+    wil::com_ptr_nothrow<ITfThreadMgr> thread_manager = thread_mgr_;
+    if (!thread_context || !thread_manager || context == nullptr ||
+        edit_record == nullptr) {
+      return;
+    }
+    const std::shared_ptr<TipPrivateContext> private_context =
+        GetPrivateContext(context);
+    if (private_context == nullptr ||
+        !private_context->input_behavior().use_mode_indicator ||
+        !private_context->input_behavior().use_mode_indicator_on_focus ||
+        !IsPrimaryMouseButtonDown()) {
+      return;
+    }
+    BOOL selection_changed = FALSE;
+    if (FAILED(edit_record->GetSelectionStatus(&selection_changed)) ||
+        !selection_changed) {
+      return;
+    }
+    BOOL focused = FALSE;
+    wil::com_ptr_nothrow<ITfDocumentMgr> document;
+    wil::com_ptr_nothrow<ITfContext> base;
+    wil::com_ptr_nothrow<ITfContext> top;
+    if (FAILED(thread_manager->IsThreadFocus(&focused)) || !focused ||
+        FAILED(thread_manager->GetFocus(&document)) || !document ||
+        FAILED(document->GetBase(&base)) || base.get() != context ||
+        FAILED(document->GetTop(&top)) || top.get() != context ||
+        !IsCurrentActivation(thread_context)) {
+      return;
+    }
+    const bool editable = IsFocusIndicatorEditable(context);
+    if (!IsCurrentActivation(thread_context)) {
+      return;
+    }
+    if (!editable) {
+      ResetFocusIndicator();
+      return;
+    }
+    // Fork: output left over from another focus domain says nothing about
+    // this field, so only current-domain output suppresses the indicator.
+    const TsfFocusSnapshot pointer_domain =
+        CaptureTsfFocusSnapshot(thread_context.get());
+    if (private_context->IsLastOutputForFocusDomain(
+            pointer_domain.focus_epoch, pointer_domain.focus_revision) &&
+        private_context->last_output().has_preedit()) {
+      return;
+    }
+    auto* manager = thread_context->GetInputModeManager();
+    // OnEndEdit has already synchronized input scopes. If the current
+    // editable context has not been observed, treat this as a focus gain.
+    if (focus_indicator_document_.get() != document.get() ||
+        focus_indicator_context_.get() != context) {
+      if (PrepareFocusIndicator(document.get())) {
+        manager->MarkFocusIndicatorReady();
+      }
+      return;
+    }
+    // The pointer and selection event are positive evidence of an edit
+    // location being chosen. Do not require hit testing or field identity.
+    // Use recent keyboard/display activity only as a repeat-suppression
+    // rule within uninterrupted observed TSF focus.
+    if (manager->TryBeginInputResumeIndicator(::GetTickCount64())) {
+      StartFocusIndicatorMouseTimer();
+    }
   }
 
   HRESULT OnDocumentMgrChanged(ITfDocumentMgr* document_mgr,
@@ -1829,6 +2083,9 @@ class TipTextServiceImpl
         return S_OK;
       }
     }
+    // Arm upstream's on-focus input mode indicator for this document.  The
+    // recheck below also covers the TSF calls this makes.
+    PrepareFocusIndicator(document_mgr);
     TipUiHandler::OnDocumentMgrChanged(
         this, document_mgr, document_domain.focus_epoch,
         document_domain.focus_revision);
@@ -2358,8 +2615,16 @@ class TipTextServiceImpl
     RETURN_IF_FAILED_HRESULT(category->RegisterGUID(
         TipDisplayAttributeZenzLiveCorrection::guid(),
         &zenz_live_correction_attribute_));
-    return category->RegisterGUID(TipDisplayAttributePendingRoman::guid(),
-                                  &pending_roman_attribute_);
+    RETURN_IF_FAILED_HRESULT(category->RegisterGUID(
+        TipDisplayAttributePendingRoman::guid(), &pending_roman_attribute_));
+    for (bool whole : {false, true}) {
+      for (bool alternate : {false, true}) {
+        RETURN_IF_FAILED_HRESULT(category->RegisterGUID(
+            TipDisplayAttributeClause::guid(whole, alternate),
+            &clause_attributes_[whole][alternate]));
+      }
+    }
+    return S_OK;
   }
 
   HRESULT InitTaskWindow() {
@@ -2382,6 +2647,7 @@ class TipTextServiceImpl
       return S_FALSE;
     }
 
+    StopFocusIndicatorMouseTimer();
     for (const auto& [id, pending] : delayed_session_commands_) {
       ::KillTimer(task_window_handle_, id);
     }
@@ -2455,6 +2721,10 @@ class TipTextServiceImpl
         return 0;
       }
 
+      if (message == WM_TIMER && wparam == kFocusIndicatorMouseTimerId) {
+        self->OnFocusIndicatorMouseTimer();
+        return 0;
+      }
       if (message == WM_TIMER &&
           self->OnDelayedSessionCommandTimer(static_cast<UINT_PTR>(wparam))) {
         return 0;
@@ -2462,6 +2732,61 @@ class TipTextServiceImpl
     }
 
     return ::DefWindowProcW(window_handle, message, wparam, lparam);
+  }
+
+  void OnFocusIndicatorMouseTimer() {
+    // KillTimer does not remove an already queued WM_TIMER. Ignore it when
+    // the current request no longer owns this timer.
+    if (!focus_indicator_mouse_timer_active_) {
+      return;
+    }
+    // Fork: hold this activation's thread context and thread manager across
+    // the TSF calls below, which can re-enter and deactivate this service.
+    const std::shared_ptr<TipThreadContext> thread = GetThreadContextLease();
+    wil::com_ptr_nothrow<ITfThreadMgr> thread_manager = thread_mgr_;
+    if (!thread || !thread_manager) {
+      ResetFocusIndicator();
+      return;
+    }
+    auto* manager = thread->GetInputModeManager();
+    const uint64_t now = ::GetTickCount64();
+    if (!manager->IsFocusIndicatorWaitingForMouseRelease() ||
+        !manager->HasPendingFocusIndicatorRequest(now)) {
+      manager->CancelFocusIndicatorRequest();
+      StopFocusIndicatorMouseTimer();
+      return;
+    }
+    // While held, avoid COM calls on every tick. Focus callbacks normally
+    // cancel the timer immediately; independently revalidate before release.
+    if (IsPrimaryMouseButtonDown()) {
+      return;
+    }
+    BOOL focused = FALSE;
+    wil::com_ptr_nothrow<ITfDocumentMgr> document;
+    if (FAILED(thread_manager->IsThreadFocus(&focused)) || !focused ||
+        FAILED(thread_manager->GetFocus(&document)) || !document ||
+        !IsCurrentActivation(thread) ||
+        document.get() != focus_indicator_document_.get()) {
+      ResetFocusIndicator();
+      return;
+    }
+    wil::com_ptr_nothrow<ITfContext> base;
+    wil::com_ptr_nothrow<ITfContext> top;
+    if (FAILED(document->GetBase(&base)) || !base ||
+        base.get() != focus_indicator_context_.get() ||
+        FAILED(document->GetTop(&top)) || top.get() != base.get() ||
+        !IsFocusIndicatorEditable(base.get()) ||
+        !IsCurrentActivation(thread)) {
+      ResetFocusIndicator();
+      return;
+    }
+    StopFocusIndicatorMouseTimer();
+    if (manager->ReleaseFocusIndicatorMouse(now) &&
+        manager->HasReadyFocusIndicatorRequest(now)) {
+      // Query the current selection/geometry via the existing read session.
+      // If mode synchronization is still pending, its callback owns the retry.
+      OnUpdateUI();
+    }
   }
 
   bool OnDelayedSessionCommandTimer(UINT_PTR id) {
@@ -2788,6 +3113,9 @@ class TipTextServiceImpl
   TfGuidAtom converted_attribute_;
   TfGuidAtom zenz_live_correction_attribute_;
   TfGuidAtom pending_roman_attribute_;
+  TfGuidAtom clause_attributes_[2][2] = {
+      {TF_INVALID_GUIDATOM, TF_INVALID_GUIDATOM},
+      {TF_INVALID_GUIDATOM, TF_INVALID_GUIDATOM}};
 
   // Used for LangBar integration.
   TipLangBar langbar_;
@@ -2815,6 +3143,9 @@ class TipTextServiceImpl
   bool pending_context_resync_ = false;
   std::vector<std::pair<bool, wil::com_ptr_nothrow<ITfContext>>>
       pending_context_lifecycle_events_;
+  wil::com_ptr_nothrow<ITfDocumentMgr> focus_indicator_document_;
+  wil::com_ptr_nothrow<ITfContext> focus_indicator_context_;
+  bool focus_indicator_mouse_timer_active_ = false;
   HWND task_window_handle_;
   HWND theme_window_handle_;
   HWND renderer_callback_window_handle_;
@@ -2832,7 +3163,7 @@ class TipTextServiceImpl
     int32_t focus_revision = 0;
     uint64_t composition_generation = 0;
   };
-  UINT_PTR next_delayed_session_timer_id_ = kDelayedSessionCommandTimerId + 1;
+  UINT_PTR next_delayed_session_timer_id_ = kFirstDynamicTimerId;
   std::map<UINT_PTR, PendingDelayedSessionCommand> delayed_session_commands_;
 };
 

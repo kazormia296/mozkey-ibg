@@ -537,6 +537,7 @@ mozc_cc_library(
     deps = [
         ":rewriter_interface",
         "//base:const",
+        "//base:port",
         "//base:version",
         "//converter:attribute",
         "//converter:segments",
@@ -555,6 +556,9 @@ mozc_cc_test(
     deps = [
         ":rewriter_interface",
         ":version_rewriter",
+        "//base:port",
+        "//base:version",
+        "//converter:attribute",
         "//converter:segments",
         "//protocol:commands_cc_proto",
         "//request:conversion_request",
@@ -1584,6 +1588,8 @@ mozc_cc_test(
         ":external_dictionary_rewriter",
         "//base:file_util",
         "//base/file:temp_dir",
+        "//composer",
+        "//composer:table",
         "//converter:attribute",
         "//converter:segments",
         "//dictionary:external_dictionary_manager",

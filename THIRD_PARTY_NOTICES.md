@@ -36,6 +36,34 @@ file-level BSD-3-Clause or Apache-2.0 notices.
 * Google/Weng BSD notice:
   `LICENSES/Fcitx5-Mozc-BSD-3-Clause.txt`
 
+## Qt Base
+
+Mozkey IbG uses Qt Base under LGPLv3. Both LGPLv3 and GPLv3 license texts
+are included in [credits_en.html](src/data/installer/credits_en.html).
+This does not change the license of Mozkey IbG's own code.
+
+The current default Qt source input is pinned in
+[`update_deps.py`](src/build_tools/update_deps.py). The build recipe is
+[`build_qt.py`](src/build_tools/build_qt.py), which applies a local
+`qyieldcpu.h` compatibility modification after extracting the archive.
+An unmodified upstream archive alone is therefore not the complete
+corresponding source for builds using that recipe.
+
+For each distributed binary, verify the actual Qt source revision, local
+changes, configuration and build/install scripts. Provide the complete
+corresponding source for the distributed Qt libraries (including changes
+and the applicable build/install scripts) through an appropriate GPLv3
+section 6 source-delivery method, and identify it alongside the binary.
+Verify that users can use an interface-compatible modified Qt library or
+otherwise exercise their LGPLv3 relinking rights, including any required
+installation information. Modification of the Qt portions and reverse
+engineering for debugging such modifications are not restricted by Mozkey IbG.
+Review the applicable Qt third-party notices as well.
+
+This description is not evidence that a particular release has satisfied
+these obligations; the exact release inputs and source delivery must be
+verified before distribution.
+
 ## Generated dictionary data
 
 Release-bundled dictionary notices, source revisions and upstream legal
@@ -89,7 +117,9 @@ notes.
   and records the source details in a generated manifest.
 * License / generated output: both project READMEs state that the source code is
   MIT-licensed and that the authors do not claim copyright over the generated
-  dictionary output.
+  dictionary output. This is not a license grant on behalf of the
+  original encyclopedia or data owners. See [DICTIONARY_NOTICES.md](src/data/installer/DICTIONARY_NOTICES.md)
+  for the separate source-data rights and release-review considerations.
 * Data note: upstream describes the dictionary as using data from Niconico
   Encyclopedia and Pixiv Encyclopedia. Mozkey IbG keeps it excluded from public
   CI artifacts and installed products (`release_approved: false` in

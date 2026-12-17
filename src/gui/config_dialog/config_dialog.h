@@ -38,6 +38,7 @@
 
 class QCheckBox;
 class QLabel;
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -123,6 +124,12 @@ class ConfigDialog : public QDialog, private Ui::ConfigDialog {
   void RecordCurrentStateAsApplied();
   bool IsModified() const;
 
+#if defined(_WIN32) || defined(__APPLE__)
+  std::function<void()> typing_sound_reset_;
+  std::function<bool()> typing_sound_modified_;
+  std::function<bool()> typing_sound_apply_;
+  std::function<void()> typing_sound_discard_;
+#endif  // _WIN32 || __APPLE__
   QWidget* conversion_status_preview_ = nullptr;
   // The settings-only controls are added to the existing Dictionary tab.
   QCheckBox* external_dictionary_enabled_ = nullptr;
@@ -134,6 +141,9 @@ class ConfigDialog : public QDialog, private Ui::ConfigDialog {
   std::string custom_roman_table_;
   std::vector<config::Config::EnglishInputException> english_input_exceptions_;
   std::string roman_table_preset_id_;
+  void RefreshLogicalLayoutUi();
+  void SelectLogicalLayoutPreset(int index);
+  void EditLogicalLayout();
   void RefreshRomanPresetUi();
   void SelectRomanPreset(int index);
   // Only populated by a successful GET_CONFIG or conditional save response.
@@ -148,6 +158,8 @@ class ConfigDialog : public QDialog, private Ui::ConfigDialog {
   int initial_preedit_method_;
   bool initial_use_keyboard_to_change_preedit_method_;
   bool initial_use_mode_indicator_;
+  bool initial_use_mode_indicator_on_focus_ = true;
+  QCheckBox* use_mode_indicator_on_focus_ = nullptr;
   int initial_windows_ime_icon_style_;
 
   bool initial_use_custom_preedit_text_color_;

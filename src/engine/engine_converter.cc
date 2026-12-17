@@ -1346,6 +1346,8 @@ void EngineConverter::MaybeExpandPrediction(
   }
   const Segment& previous_segment = segments_.conversion_segment(0);
   const int previous_id = candidate_list_.focused_id();
+  const size_t previous_row = candidate_list_.focused_index() -
+                              candidate_list_.GetVisibleRange().first;
   if (!previous_segment.is_valid_index(previous_id)) {
     return;
   }
@@ -1375,7 +1377,9 @@ void EngineConverter::MaybeExpandPrediction(
       break;
     }
   }
-  if (!restored) {
+  if (restored) {
+    candidate_list_.SetFocusedVisibleRow(previous_row);
+  } else {
     // No equivalent candidate survived: do not select an unrelated result at
     // the old integer index. CandidateNext() will wrap from here to the new
     // first candidate. This also works when the expanded list shrinks.
@@ -1905,11 +1909,10 @@ bool EngineConverter::CommitSuggestionByIndex(
     const size_t index, const composer::Composer& composer,
     const commands::Context& context, size_t* consumed_key_size) {
   DCHECK(CheckState(SUGGESTION));
-  if (index >= candidate_list_.size()) {
-    LOG(ERROR) << "index is out of the range: " << index;
+  if (!candidate_list_.MoveToVisibleIndex(index)) {
+    LOG(ERROR) << "index is out of the visible range: " << index;
     return false;
   }
-  candidate_list_.MoveToPageIndex(index);
   UpdateSelectedCandidateIndex();
   return CommitSuggestionInternal(composer, context, consumed_key_size);
 }
@@ -2482,7 +2485,8 @@ void EngineConverter::CandidateMoveToPageIndex(const size_t index) {
   SegmentFocus();
 }
 
-bool EngineConverter::CandidateMoveToShortcut(const char shortcut) {
+bool EngineConverter::CandidateMoveToShortcut(const char shortcut,
+                                               size_t app_owned_page_size) {
   DCHECK(CheckState(PREDICTION | CONVERSION));
 
   if (!candidate_list_visible_) {
@@ -2505,7 +2509,11 @@ bool EngineConverter::CandidateMoveToShortcut(const char shortcut) {
     return false;
   }
 
-  if (!candidate_list_.MoveToPageIndex(index)) {
+  const bool moved =
+      app_owned_page_size == 0
+          ? candidate_list_.MoveToVisibleIndex(index)
+          : candidate_list_.MoveToFlattenedPageIndex(index, app_owned_page_size);
+  if (!moved) {
     MOZC_VLOG(1) << "shortcut is out of the range.";
     return false;
   }
@@ -2814,7 +2822,10 @@ EngineConverter* EngineConverter::Clone() const {
   if (engine_converter->CheckState(SUGGESTION | PREDICTION | CONVERSION)) {
     // UpdateCandidateList() is not simple setter and it uses some members.
     engine_converter->UpdateCandidateList();
-    engine_converter->candidate_list_.MoveToId(candidate_list_.focused_id());
+    if (engine_converter->candidate_list_.MoveToId(candidate_list_.focused_id())) {
+      engine_converter->candidate_list_.RestoreFocusedViewportFrom(
+          candidate_list_);
+    }
     engine_converter->SetCandidateListVisible(candidate_list_visible_);
   }
 

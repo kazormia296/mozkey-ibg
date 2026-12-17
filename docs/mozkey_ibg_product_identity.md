@@ -92,8 +92,18 @@ The uninstaller removes only these Mozkey IbG paths and labels. It does not
 remove upstream Mozkey bundles, launch agents, profiles, or Grimodex consumers.
 
 The bundled Zenz runtime lives in `MozkeyIbG.app/Contents/Resources/ZenzRuntime`
-and its scorer socket and lock live in `/tmp/mozkey-ibg_zenz_<uid>/`, never in
-upstream Mozkey's `/tmp/mozc_zenz_<uid>/`.
+and its scorer socket and lock live in `mozkey-ibg-zenz/` under the per-user
+Darwin temporary directory (`_CS_DARWIN_USER_TEMP_DIR`, owner-only), never in
+upstream Mozkey's `mozkey-zenz/` directory there. Before the sync to upstream
+Mozkey v1.4.0 the directory was `/tmp/mozkey-ibg_zenz_<uid>/`.
+
+Typing-sound settings and user sounds added by upstream Mozkey v1.4.0 stay in
+the Mozkey IbG namespace as well. On macOS they are stored in the
+`io.github.kazormia296.mozkey-ibg.inputmethod.Japanese` preference domain and
+changes are announced as
+`io.github.kazormia296.mozkey-ibg.TypingSound.changed.v2`; on Windows they live
+in `typing_sound\` under the Mozkey IbG user profile directory. Nothing is
+shared with an upstream Mozkey installed side by side.
 
 The package preinstall (`src/mac/preflight_mozkey_release.sh`) and postinstall
 (`src/mac/postflight_mozkey_oss_cleanup.sh`, appended by
