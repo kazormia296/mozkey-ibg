@@ -18865,7 +18865,7 @@ TEST_F(SessionTest, ContinuousViewportSelectsDisplayedShortcut) {
   Session session(engine);
   InitSessionToPrecomposition(&session);
   config::Config config;
-  config::ConfigHandler::GetDefaultConfig(&config);
+  GetSessionTestConfig(&config);
   config.set_session_keymap(config::Config::MSIME);
   config.set_use_live_conversion(false);
   config.set_show_candidate_window_on_initial_conversion(true);
