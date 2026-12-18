@@ -61,7 +61,7 @@ Mozkeyの由来やフォーク元のcreditを置き換えるものではあり�
 Mozkey自体はgoogle/mozcを基盤としているため、Mozcとそのコントリビューターへの
 著作権表示、ライセンス、attributionも引き続き保持します。
 
-現在のMozkey IbGは、フォーク元の**Mozkey v1.2.0**に追従しています。Mozkey v1.2.0までの
+現在のMozkey IbGは、フォーク元の**Mozkey v1.4.0**に追従しています。Mozkey v1.4.0までの
 変換・学習・UIの機能、修正、既定値を取り込んだうえで、Mozkey IbG固有の製品識別子、
 Grimodex連携、Linux / Fcitx5対応、セキュリティ強化を重ねています。フォーク元がv1.1.0で
 導入したLinuxのprofile分離とinstall path分離は、仕組みだけを取り込み、識別子は
@@ -315,8 +315,43 @@ sudo env PREFIX=/usr ../scripts/install_mozkey_linux_bazel
 - フォーク元がv1.2.0で追加した実験的なLinux向けZenz server / launcherは、runtimeとしては
   採用していない。LinuxのZenzはMozkey IbGの既存の経路のまま
 
+### Mozkey v1.3.0・v1.4.0から取り込んだ機能
+
+- 変換候補の連続スクロール: 候補一覧を固定page単位で切り替えず、選択位置が表示範囲の
+  端を越えると1行ずつ移動する。明示的なpage移動、先頭・末尾間の循環、数字・英字の
+  shortcutは維持。Windows TSFでapplication自身が候補UIを管理する場合は、互換性のため
+  固定pageのままにする
+- 打鍵音（Windows / macOS）: IME ON時の入力に、30種類の標準音源と最大8種類のユーザー
+  音源（WAV）を利用できる。初期状態は無効で、presetは`Silent`、音量は25%。password欄、
+  private input、Mozkey IbGがsecure inputと判定した入力欄では再生しない。Linux /
+  Fcitx5は未対応
+- 日本語ローマ字入力専用の論理配列（Windows / macOS）: QWERTY keyboardのまま、大西配列・
+  大和配列・夏目配列・Colemak・US Dvorakを選べる。割り当ての編集と、custom配列のJSON
+  入出力に対応。初期値は「変更しない」で、かな入力・英数入力・shortcutには影響しない
+- 候補・suggest・用例windowの外観の刷新（Windows / macOS）: 候補間隔の調整
+  （-4〜+8）、3種類の選択style、14色のcustom配色、候補・suggest・ルビ向けの26種類の
+  配色preset
+- 入力mode indicatorを、入力欄がfocusを得たとき・戻ったとき、入力を中断したあとmouseで
+  入力位置を指定したときにも表示（Windows）。設定画面からON / OFFでき、初期値はON。
+  Mozkey IbGでは、focus先の入力欄を特定でき、secure inputではないと確認できた場合に
+  限って表示する
+- ライブ変換中は、文節を明示的に選択するまで、文字種変換（標準キー設定のF6〜F10など）を
+  未確定文字列全体に適用。Windows / macOSでは変換済み文節の下線表示を改善
+- 外部辞書がローマ字入力の解決前のASCII入力文字列も照合する。たとえばTSVの読みを
+  `abc`にすると、ひらがなmodeのまま`abc`と入力して変換できる
+- 英字表記辞書の優先表記に、内部の半角spaceを使える（例: `visualstudio` →
+  `Visual Studio`）
+- `ばーじょん`の変換候補には、Mozkey IbGの製品名とversionを表示する
+- macOSでは、Zenz scorerの接続先を検証してから入力を送る。socketはuserごとの一時
+  directoryにある`mozkey-ibg-zenz`の下へ移した
+- 既定値の変更: 未設定のprofileでは、角丸の既定値が候補13、suggest9、ルビ16になる。
+  明示的に保存した値は変わらない
+- release candidateのbuildで、同梱するQtに対応するsource一式（LGPL向け）をCIの
+  artifactとして保存する。名前は`MozkeyIbG_vX.Y.Z_<os>_<arch>_Qt_source.zip`で、
+  macOSはarm64のみ
+
 各機能の詳細な仕様は、フォーク元
-[Mozkey v1.2.0のREADME](https://github.com/koyasi777/mozkey/blob/v1.2.0/README.md)
+[Mozkey v1.4.0のREADME](https://github.com/koyasi777/mozkey/blob/v1.4.0/README.md)
 にまとまっています。ただし、そこに書かれたdownload・install手順、release asset名
 （`Mozkey_v…`）、製品識別子はフォーク元Mozkeyのものであり、Mozkey IbGには
 適用されません。
@@ -470,7 +505,7 @@ as part of the full lineage.
 `Integrated by Grimodex` credits the integration and maintenance performed in
 this downstream fork; it does not replace Mozkey's origin or upstream credit.
 
-Mozkey IbG currently tracks upstream **Mozkey v1.2.0**. It adopts the
+Mozkey IbG currently tracks upstream **Mozkey v1.4.0**. It adopts the
 conversion, learning, and UI features, fixes, and defaults up to that release,
 and layers the Mozkey IbG product identity, Grimodex integration, Linux / Fcitx5
 support, and security hardening on top. Upstream's v1.1.0 Linux profile and
@@ -622,11 +657,38 @@ for exact dependencies, attestation, rollback, and uninstall behavior.
   earlier `LocalLow\MozkeyIbG\zenz_feedback.tsv` that keeps the old file
 - Upstream's experimental Linux Zenz server / launcher from v1.2.0 is not used
   at runtime; Linux Zenz keeps the existing Mozkey IbG path
+- Adopted from upstream Mozkey v1.3.0 / v1.4.0: continuous candidate scrolling
+  that moves the list one row at a time instead of switching fixed pages
+  (application-owned Windows TSF candidate UIs keep fixed pages), script and
+  width conversion applied to the whole live preedit until a clause is
+  selected, external dictionaries that also match the raw romaji key sequence,
+  English spellings with internal spaces, and `ばーじょん` candidates that show
+  the Mozkey IbG product name and version
+- Windows / macOS additions from v1.3.0 / v1.4.0: typing sounds while the IME
+  is on (off by default; 30 built-in sounds and up to 8 custom WAV sounds;
+  never played in password fields, private input, or fields Mozkey IbG treats
+  as secure input; not available on Linux / Fcitx5), logical layouts for
+  Japanese romaji input (Onishi, Yamato, Natsume, Colemak, US Dvorak, editable,
+  JSON import / export, "Do not change" by default), and refreshed candidate,
+  suggestion, and infolist windows with spacing adjustment, three selection
+  styles, 14 custom colors, and 26 color presets
+- On Windows, the input mode indicator also appears when a text field gains or
+  regains focus or when the mouse sets an input position after a pause (on by
+  default, switchable in the configuration tool). Mozkey IbG shows it only
+  after it has resolved the focused field and confirmed it is not secure input
+- On macOS, the Zenz scorer endpoint is verified before input is sent, and its
+  socket moves under the per-user temporary directory in `mozkey-ibg-zenz`
+- Default changes from v1.3.0 / v1.4.0: profiles that never set them now get
+  corner radii of 13 (candidates), 9 (suggestions), and 16 (ruby); saved values
+  are unchanged
+- Release-candidate builds keep the corresponding Qt source kit (for LGPL) as
+  a CI artifact named `MozkeyIbG_vX.Y.Z_<os>_<arch>_Qt_source.zip`; macOS is
+  arm64 only
 - Safe Grimodex project dictionaries with secure-input boundaries
 - Pinned public dictionary profile separated from local-evaluation data
 
 The detailed behavior of the inherited features is documented in the upstream
-[Mozkey v1.2.0 README](https://github.com/koyasi777/mozkey/blob/v1.2.0/README.md).
+[Mozkey v1.4.0 README](https://github.com/koyasi777/mozkey/blob/v1.4.0/README.md).
 Its download and installation instructions, release asset names (`Mozkey_v…`),
 and product identifiers describe upstream Mozkey and do not apply to Mozkey IbG.
 

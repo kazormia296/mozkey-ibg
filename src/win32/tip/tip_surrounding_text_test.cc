@@ -110,6 +110,26 @@ TEST(TipSurroundingTextUtilTest, ShouldMoveAnchorForReconversion) {
       true, true, info));
 }
 
+TEST(TipSurroundingTextUtilTest, MissingScopeDoesNotVetoTypingSound) {
+  TipSurroundingTextInfo info;
+  EXPECT_FALSE(info.typing_sound_scope_blocked);
+  EXPECT_FALSE(TipSurroundingTextUtil::BlocksTypingSound({}));
+  info.used_legacy_imm32_fallback = true;
+  EXPECT_FALSE(info.typing_sound_scope_blocked);
+  EXPECT_FALSE(TipSurroundingTextUtil::BlocksTypingSound({IS_DEFAULT}));
+  EXPECT_FALSE(TipSurroundingTextUtil::BlocksTypingSound({IS_HIRAGANA, IS_TEXT}));
+}
+
+TEST(TipSurroundingTextUtilTest, ExplicitSensitiveOrUnsupportedScopesVetoSound) {
+  for (const auto scope : {IS_PASSWORD, IS_PRIVATE, IS_NUMERIC_PASSWORD,
+                           IS_NUMERIC_PIN, IS_ALPHANUMERIC_PIN,
+                           IS_ALPHANUMERIC_PIN_SET, IS_PHRASELIST}) {
+    EXPECT_TRUE(TipSurroundingTextUtil::BlocksTypingSound({scope}));
+    EXPECT_TRUE(TipSurroundingTextUtil::BlocksTypingSound({IS_DEFAULT, scope}));
+    EXPECT_TRUE(TipSurroundingTextUtil::BlocksTypingSound({scope, IS_DEFAULT}));
+  }
+}
+
 TEST(TipSurroundingTextUtilTest, ContainsPasswordInputScope) {
   EXPECT_FALSE(TipSurroundingTextUtil::ContainsPasswordInputScope({}));
   EXPECT_FALSE(TipSurroundingTextUtil::ContainsPasswordInputScope(

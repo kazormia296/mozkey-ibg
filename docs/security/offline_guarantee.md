@@ -51,8 +51,9 @@ the signed package payload: the Universal `mozc_zenz_scorer` and
 `mozc_zenz_guard` helpers, the source-pinned and patched Universal
 `llama-server` (llama.cpp v0.7.0), the unmodified GGUF model, and
 `BUILD-CONTRACT.txt`. The converter talks to the scorer over a per-user Unix
-domain socket in a Mozkey IbG-specific directory
-(`/tmp/mozkey-ibg_zenz_<uid>`), never over the network, and the scorer
+domain socket in a Mozkey IbG-specific directory (`mozkey-ibg-zenz` under the
+owner-only per-user Darwin temporary directory; it verifies the scorer before
+sending input), never over the network, and the scorer
 communicates with `llama-server` through localhost only. `mozc_zenz_guard`
 supervises the worker so it exits when the scorer goes away. Release CI
 verifies the embedded build contract and completes a real inference request

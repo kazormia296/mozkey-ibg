@@ -275,11 +275,12 @@ class AsyncSetFocusEditSessionImpl final
   AsyncSetFocusEditSessionImpl(
       wil::com_ptr_nothrow<TipTextService> text_service,
       wil::com_ptr_nothrow<ITfContext> context, uint64_t scheduled_focus_epoch,
-      int32_t scheduled_focus_revision)
+      int32_t scheduled_focus_revision, bool refresh_display_compatibility)
       : text_service_(std::move(text_service)),
         context_(std::move(context)),
         scheduled_focus_epoch_(scheduled_focus_epoch),
-        scheduled_focus_revision_(scheduled_focus_revision) {}
+        scheduled_focus_revision_(scheduled_focus_revision),
+        refresh_display_compatibility_(refresh_display_compatibility) {}
 
   // The ITfEditSession interface method.
   // This function is called back by the TSF thread manager when an edit
@@ -309,7 +310,11 @@ class AsyncSetFocusEditSessionImpl final
       // Never do that for a field whose scope is unknown or IS_PASSWORD; a
       // later composition in a non-secure field still performs its own
       // recovery sample.
-      if (input_scopes_resolved &&
+      // Upstream skips the prewarm when the caller only re-synchronizes focus
+      // state (refresh_display_compatibility_ == false).  No Mozkey IbG caller
+      // passes false today: a regained thread focus goes through
+      // OnDocumentMgrChanged(), which keeps the fork's refresh.
+      if (refresh_display_compatibility_ && input_scopes_resolved &&
           !TipSurroundingTextUtil::ContainsPasswordInputScope(input_scopes) &&
           IsContextFocusedForSnapshot(text_service_.get(), context_.get(),
                                       scheduled_domain,
@@ -352,7 +357,8 @@ class AsyncSetFocusEditSessionImpl final
                                      /*require_nonsecure=*/false)) {
       return S_OK;
     }
-    const auto action = thread_context->GetInputModeManager()->OnSetFocus(
+    auto* input_mode_manager = thread_context->GetInputModeManager();
+    const auto action = input_mode_manager->OnSetFocus(
         system_open, system_input_mode, input_scopes);
     if (!IsContextFocusedForSnapshot(text_service_.get(), context_.get(),
                                      scheduled_domain,
@@ -367,7 +373,7 @@ class AsyncSetFocusEditSessionImpl final
     TsfFocusSnapshot resolved_domain;
     if (!SendTsfResetContextForProgram(
             text_service_.get(), program, private_context->GetClient(),
-            thread_context->GetInputModeManager()->IsPasswordInputScope(),
+            input_mode_manager->IsPasswordInputScope(),
             &resolved_domain)) {
       return E_FAIL;
     }
@@ -379,7 +385,11 @@ class AsyncSetFocusEditSessionImpl final
                                      /*require_nonsecure=*/false)) {
       return S_OK;
     }
-    if (action == TipInputModeManager::kUpdateUI) {
+    // Only a focus generation that survived every recheck above may arm the
+    // input mode indicator; a stale callback leaves the request to expire.
+    input_mode_manager->MarkFocusIndicatorReady();
+    if (action == TipInputModeManager::kUpdateUI ||
+        input_mode_manager->HasReadyFocusIndicatorRequest(::GetTickCount64())) {
       TipEditSessionImpl::UpdateUI(text_service_.get(), context_.get(),
                                    read_cookie, resolved_domain.focus_epoch,
                                    resolved_domain.focus_revision);
@@ -392,6 +402,7 @@ class AsyncSetFocusEditSessionImpl final
   wil::com_ptr_nothrow<ITfContext> context_;
   uint64_t scheduled_focus_epoch_;
   int32_t scheduled_focus_revision_;
+  const bool refresh_display_compatibility_;
 };
 
 bool OnUpdateOnOffModeAsync(TipTextService* text_service, ITfContext* context,
@@ -1585,11 +1596,14 @@ bool TipEditSession::OnLayoutChangedAsync(TipTextService* text_service,
 bool TipEditSession::OnSetFocusAsync(TipTextService* text_service,
                                      ITfDocumentMgr* document_manager,
                                      uint64_t focus_epoch,
-                                     int32_t focus_revision) {
+                                     int32_t focus_revision,
+                                     bool refresh_display_compatibility) {
   // This does not touch TSF text and can run before the asynchronous read edit
   // session. It prevents a previous context's dynamic display background from
   // remaining active during the focus handoff.
-  TipEditSessionImpl::ResetGeckoDisplayCompatibility();
+  if (refresh_display_compatibility) {
+    TipEditSessionImpl::ResetGeckoDisplayCompatibility();
+  }
 
   if (text_service == nullptr) {
     return false;
@@ -1616,10 +1630,12 @@ bool TipEditSession::OnSetFocusAsync(TipTextService* text_service,
   // synchronously, before the asynchronous edit session can race with the
   // first real composition. The later prewarm callback may only populate an
   // empty/retryable cache; it must never clear a sample created by typing.
-  if (const std::shared_ptr<TipPrivateContext> private_context =
-          text_service->GetPrivateContext(context.get());
-      private_context != nullptr) {
-    private_context->ClearPendingRomanDisplayColors();
+  if (refresh_display_compatibility) {
+    if (const std::shared_ptr<TipPrivateContext> private_context =
+            text_service->GetPrivateContext(context.get());
+        private_context != nullptr) {
+      private_context->ClearPendingRomanDisplayColors();
+    }
   }
 
   // When RequestEditSession fails, it does not maintain the reference count.
@@ -1627,7 +1643,7 @@ bool TipEditSession::OnSetFocusAsync(TipTextService* text_service,
   // per object.
   auto edit_session = MakeComPtr<AsyncSetFocusEditSessionImpl>(
       text_service, context, scheduled_domain.focus_epoch,
-      scheduled_domain.focus_revision);
+      scheduled_domain.focus_revision, refresh_display_compatibility);
 
   HRESULT edit_session_result = S_OK;
   const HRESULT hr = context->RequestEditSession(

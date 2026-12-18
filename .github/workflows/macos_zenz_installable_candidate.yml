@@ -123,6 +123,14 @@ jobs:
           set -euo pipefail
           python3 build_tools/build_qt.py --release --confirm_license --macos_cpus=arm64
 
+      - name: Capture arm64 Qt source kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/release/capture_qt_source.py capture \
+            --version "$EXPECTED_RELEASE_VERSION" --target macos_arm64 \
+            --sha "$GITHUB_SHA" --output "$RUNNER_TEMP/qt-source"
+
       - name: Build and stage source-pinned Universal Zenz runtime
         shell: /bin/zsh {0}
         run: |
@@ -244,6 +252,26 @@ jobs:
               encoding='utf-8')
           print(report.read_text())
           PYCHK
+
+      - name: Bind Qt source kit to exact verified candidate
+        shell: bash
+        env:
+          CANDIDATE_FILE: ${{ steps.resolve_artifact.outputs.filename }}
+        run: |
+          set -euo pipefail
+          python3 tools/release/capture_qt_source.py bind \
+            --version "$EXPECTED_RELEASE_VERSION" --target macos_arm64 \
+            --sha "$GITHUB_SHA" --output "$RUNNER_TEMP/qt-source" \
+            --package "installable-candidate/$CANDIDATE_FILE"
+
+      - name: Upload Qt source kit and candidate binding
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        with:
+          name: mozkey-ibg-qt-source-macos-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qt-source/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
 
       - name: Upload isolated installable candidate (not signed or notarized)
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6

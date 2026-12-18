@@ -12,8 +12,9 @@ namespace zenz {
 // The experimental Linux POSIX scorer uses a validated XDG_RUNTIME_DIR in a
 // dedicated mozkey-ibg-zenz directory; Linux production uses the fork's
 // separate named-pipe endpoint. An invalid runtime root disables this optional
-// endpoint (no implicit /tmp fallback). macOS retains its legacy per-UID /tmp
-// path. The scorer creates and validates the child directory before binding.
+// endpoint (no implicit /tmp fallback). macOS uses a mozkey-ibg-zenz directory
+// below the validated per-user _CS_DARWIN_USER_TEMP_DIR, never /tmp. The scorer
+// creates and validates the child directory before binding.
 std::string GetZenzUnixSocketDirectory();
 
 // Returns the deterministic Unix-domain socket path shared by mozc_server and

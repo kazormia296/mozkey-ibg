@@ -58,6 +58,8 @@
 #include "win32/tip/tip_surrounding_text.h"
 #include "win32/tip/tip_text_service.h"
 #include "win32/tip/tip_thread_context.h"
+#include "win32/tip/tip_ui_element_delegate.h"
+#include "win32/tip/tip_ui_element_manager.h"
 #include "win32/tip/tip_writing_direction.h"
 #include "win32/tip/tip_zenz_context_request.h"
 
@@ -225,6 +227,53 @@ bool GetOpenAndMode(TipTextService* text_service, ITfContext* context,
   return has_valid_logical_mode && has_valid_visible_mode;
 }
 
+// A registered candidate UI with Show(FALSE) is not drawn by Mozkey IbG.
+// Its consumer receives the fixed-page, flattened TSF list. A missing UI
+// element is different from an app-owned element; do not infer ownership
+// from the absence of a window.
+//
+// Mozkey IbG: IsShown() is not a plain local read here.  It also answers
+// FALSE for an element whose focus domain or output generation is no longer
+// current, and it queries TSF focus state, which can re-enter this service.
+// So only the element of the output that is still current for this focus
+// domain may report an application-owned UI, that state is checked again
+// after the call, and the element is kept alive across it.  Anything else
+// leaves the field unset, which is the engine-owned default.
+void FillAppOwnedCandidatePageSize(
+    TipTextService* text_service, ITfContext* context,
+    const std::shared_ptr<TipPrivateContext>& private_context,
+    Context* mozc_context) {
+  if (text_service == nullptr || context == nullptr ||
+      private_context == nullptr || mozc_context == nullptr) {
+    return;
+  }
+  const std::shared_ptr<TipThreadContext> thread_context =
+      text_service->GetThreadContextLease();
+  if (!thread_context) {
+    return;
+  }
+  const TsfFocusSnapshot domain = CaptureTsfFocusSnapshot(thread_context.get());
+  const uint64_t generation = private_context->last_output_generation();
+  if (!private_context->IsLastOutputForFocusDomainAndGeneration(
+          domain.focus_epoch, domain.focus_revision, generation)) {
+    return;
+  }
+  const wil::com_ptr_nothrow<ITfUIElement> candidate_ui =
+      private_context->GetUiElementManager()->GetElementForGeneration(
+          TipUiElementManager::kCandidateWindow, generation);
+  BOOL shown = TRUE;
+  if (!candidate_ui || FAILED(candidate_ui->IsShown(&shown)) || shown) {
+    return;
+  }
+  if (!IsTsfContextFocusedForSnapshot(text_service, context, domain,
+                                      /*require_nonsecure=*/true) ||
+      !private_context->IsLastOutputForFocusDomainAndGeneration(
+          domain.focus_epoch, domain.focus_revision, generation)) {
+    return;
+  }
+  mozc_context->set_app_owned_candidate_page_size(kTsfCandidatePageSize);
+}
+
 void FillMozcContextCommon(TipTextService* text_service, ITfContext* context,
                            bool include_surrounding_text,
                            Context* mozc_context) {
@@ -246,6 +295,8 @@ void FillMozcContextCommon(TipTextService* text_service, ITfContext* context,
           WritingDirection::kVertical) {
     mozc_context->set_vertical_writing(true);
   }
+  FillAppOwnedCandidatePageSize(text_service, context, private_context,
+                                mozc_context);
 }
 
 HRESULT OnTestKey(TipTextService* text_service, ITfContext* context,
@@ -483,7 +534,8 @@ HRESULT OnTestKey(TipTextService* text_service, ITfContext* context,
 void FillMozcContextForOnKey(
     TipTextService* text_service, ITfContext* context,
     const TipSurroundingTextInfo* generic_info,
-    const TipZenzContextRequest& zenz_context_request, Context* mozc_context) {
+    const TipZenzContextRequest& zenz_context_request, Context* mozc_context,
+    bool& typing_sound_scope_blocked) {
   if (mozc_context == nullptr) {
     return;
   }
@@ -548,6 +600,8 @@ void FillMozcContextForOnKey(
             WritingDirection::kVertical) {
       mozc_context->set_vertical_writing(true);
     }
+    FillAppOwnedCandidatePageSize(text_service, context, private_context,
+                                  mozc_context);
   }
 
   if (generic_info == nullptr) {
@@ -619,6 +673,14 @@ void FillMozcContextForOnKey(
   const bool has_trusted_extended_info =
       has_extended_info && !extended_info.used_legacy_imm32_fallback &&
       !extended_info.is_password_input_scope;
+  // Reuse any veto from an already requested extended TSF read.  This is
+  // audio-only; leave all conversion and context fields unchanged.  Unlike
+  // the text above, the veto also applies when that read reported a password
+  // scope, which this fork never treats as trusted text.
+  if (has_extended_info && !extended_info.used_legacy_imm32_fallback &&
+      extended_info.typing_sound_scope_blocked) {
+    typing_sound_scope_blocked = true;
+  }
 
   if (zenz_context_request.preceding_length > 0) {
     const bool use_extended_preceding =
@@ -949,12 +1011,29 @@ HRESULT OnKey(TipTextService* text_service, ITfContext* context,
         Win32KeyboardInterface::CreateDefault());
 
     Context mozc_context;
+    bool typing_sound_scope_blocked =
+        has_generic_info && generic_info.typing_sound_scope_blocked;
     FillMozcContextForOnKey(
         text_service, context, has_generic_info ? &generic_info : nullptr,
-        zenz_context_request, &mozc_context);
+        zenz_context_request, &mozc_context, typing_sound_scope_blocked);
     if (!is_key_output_transaction_current()) {
       *eaten = TRUE;
       return S_OK;
+    }
+
+    // Reuse scope vetoes from the existing reads, but do not require a
+    // surrounding-text read to succeed. Unknown scopes may play audio;
+    // explicit sensitive scopes must not. No additional IPC is needed.
+    // The converted KeyEvent is filtered again at the server boundary.
+    // Fork: a context that failed closed to secure input never requests audio.
+    if (open && is_key_down && !typing_sound_scope_blocked &&
+        mozc_context.input_field_type() != Context::PASSWORD &&
+        !mozc_context.grimodex().secure_input() &&
+        !keyboard_status.IsPressed(VK_CONTROL) &&
+        !keyboard_status.IsPressed(VK_MENU) &&
+        !keyboard_status.IsPressed(VK_LWIN) &&
+        !keyboard_status.IsPressed(VK_RWIN)) {
+      mozc_context.set_request_typing_sound(true);
     }
 
     InputState next_state;

@@ -97,7 +97,8 @@ class TipEditSession {
   static bool OnSetFocusAsync(TipTextService* text_service,
                               ITfDocumentMgr* document_manager,
                               uint64_t focus_epoch,
-                              int32_t focus_revision);
+                              int32_t focus_revision,
+                              bool refresh_display_compatibility = true);
 
   // Begins an async edit session to handle on-mode-changed event.
   static bool OnModeChangedAsync(TipTextService* text_service,

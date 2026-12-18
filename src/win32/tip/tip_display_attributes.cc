@@ -270,6 +270,22 @@ TF_DISPLAYATTRIBUTE CreateZenzLiveCorrectionAttributeFromConfig() {
 
 #ifdef GOOGLE_JAPANESE_INPUT_BUILD
 
+// Clause presentation identities: [whole][alternate].
+constexpr GUID kDisplayAttributeClauses[2][2] = {
+    {
+        {0x7606d148, 0xb445, 0x5538,
+         {0xa2, 0x1d, 0x20, 0xf7, 0x3f, 0x42, 0xf8, 0xd6}},
+        {0xd6a50643, 0xae07, 0x57a2,
+         {0xb1, 0x75, 0xd2, 0x55, 0xa2, 0xe2, 0x66, 0xff}},
+    },
+    {
+        {0x2e1b28c3, 0x16db, 0x5689,
+         {0x99, 0xfb, 0xca, 0x7b, 0x58, 0xe5, 0x0f, 0x59}},
+        {0x66547a77, 0x7d9c, 0x5832,
+         {0x99, 0x69, 0x16, 0x8e, 0x8b, 0x3e, 0x6a, 0x74}},
+    },
+};
+
 // {DDF5CDBA-C3FF-4BAF-B817-CC9210FAD27E}
 constexpr GUID kDisplayAttributeInput = {
     0xddf5cdba,
@@ -302,6 +318,25 @@ constexpr GUID kDisplayAttributePendingRoman = {
 
 // Mozkey IbG display attribute GUIDs.  Every one is fork-specific and must
 // differ from upstream Mozkey's so both TIPs can be registered side by side.
+
+// Clause presentation identities: [whole][alternate].  Each is the UUIDv5 of
+// "tsf/display-attribute/clause/whole=<0|1>/alternate=<0|1>" in the namespace
+// UUIDv5(URL, "https://github.com/kazormia296/mozkey-ibg").
+constexpr GUID kDisplayAttributeClauses[2][2] = {
+    {
+        {0xb6171125, 0xd7a7, 0x5d68,
+         {0x9a, 0x9c, 0xa3, 0x0d, 0x3f, 0xb4, 0xf1, 0x19}},
+        {0xc8e79a97, 0xd67f, 0x5b0a,
+         {0x87, 0xd2, 0xf3, 0x84, 0x83, 0x75, 0x9c, 0x07}},
+    },
+    {
+        {0x6556a29b, 0x6e7b, 0x56f3,
+         {0x80, 0x4b, 0x24, 0xbe, 0x44, 0xb9, 0x53, 0x72}},
+        {0x376e56f8, 0x6c0d, 0x5295,
+         {0x92, 0xc4, 0x71, 0x87, 0x10, 0xcf, 0x0e, 0x24}},
+    },
+};
+
 // {1A677FDF-21DA-4577-8A18-E77B928CFD2D}
 constexpr GUID kDisplayAttributeInput = {
     0x1a677fdf,
@@ -444,6 +479,26 @@ STDMETHODIMP TipDisplayAttributeConverted::GetAttributeInfo(
 
 const GUID& TipDisplayAttributeConverted::guid() {
   return kDisplayAttributeConverted;
+}
+
+TipDisplayAttributeClause::TipDisplayAttributeClause(bool whole, bool alternate)
+    : TipDisplayAttribute(guid(whole, alternate), kInputAttribute,
+                          L"TextService Display Attribute Converted Clause"),
+      whole_(whole) {}
+
+STDMETHODIMP TipDisplayAttributeClause::GetAttributeInfo(
+    TF_DISPLAYATTRIBUTE* absl_nullable attribute) {
+  TF_DISPLAYATTRIBUTE attr = whole_ ? CreateConvertedAttributeFromConfig()
+                                    : CreateInputAttributeFromConfig();
+  attr.lsStyle = TF_LS_SOLID;
+  // Live preview is not a selected clause. Keep both clause styles thin.
+  attr.fBoldLine = FALSE;
+  attr.bAttr = TF_ATTR_CONVERTED;
+  return SaveToOutParam(attr, attribute);
+}
+
+const GUID& TipDisplayAttributeClause::guid(bool whole, bool alternate) {
+  return kDisplayAttributeClauses[whole][alternate];
 }
 
 TipDisplayAttributeZenzLiveCorrection::TipDisplayAttributeZenzLiveCorrection()
