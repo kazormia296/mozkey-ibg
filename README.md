@@ -269,12 +269,18 @@ sudo env PREFIX=/usr ../scripts/install_mozkey_linux_bazel
   Windowsで調整可能
 - 未確定文字の近くに「入力中・Mozc・Zenz処理中・Zenz適用済み」を表示する
   変換状態indicator（Windows / macOS）。配色・形状・位置を調整可能。macOSの新しい
-  indicatorは実機検証が未完了
+  indicatorは実機検証が未完了。Linux Fcitx5では同じ文言を入力panelの読みの横へ
+  badge（themeの強調色）として表示する。色や形はFcitx5のthemeに従う
 - 縦書き対応（Windows / macOS）: 候補、suggest、用例、rubyを縦組みに合わせて配置し、
   対応するkeymapでは矢印keyを視覚方向に合わせて解釈。横書きの既存動作は維持
 - 未確定文字の文字色、背景色、下線色の設定と、変換規則の途中にある未確定ローマ字を
   薄く表示するopt-in設定（Windows）
 - IME mode indicatorのlight / dark theme追従（Windows）
+- Linux Fcitx5でも、入力modeの切り替え時と入力欄へのfocus時に「あ」「A」などの
+  mode indicatorを入力panelへ短時間表示する。設定画面の「カーソル周辺に入力モードを
+  表示する」と「入力箇所がアクティブになったときにも表示する」に従い、Fcitx5側で
+  入力メソッド情報の表示を無効にしている場合は表示しない。password欄などMozkey IbGが
+  secure inputと判定した入力欄では「保護入力」を併記する
 - 既定IMEの設定と以前の設定へのrestore（Windows）
 - 既定・monochrome black・monochrome whiteのIME icon（Windows）
 - Windows Searchなどのimmersive TSF環境で、候補、suggest、rubyがhostの背面へ
@@ -292,8 +298,11 @@ sudo env PREFIX=/usr ../scripts/install_mozkey_linux_bazel
   互いを置き換えない
 - 英字表記辞書: ひらがなmodeのまま`GitHub`のような英字表記を入力・選択。語ごとに
   「自動英字化」と「候補のみ」を選べる
-- 候補を先頭に固定（Windows / macOS）: 通常変換の候補を右クリックして固定・解除。
-  固定内容は読みごとにlocalへ保存する。Fcitx5には固定用のUIがない
+- 候補を先頭に固定: 通常変換の候補を右クリックして固定・解除（Windows / macOS）。
+  固定内容は読みごとにlocalへ保存する。Linux Fcitx5では固定した候補に「固」を表示し、
+  focus中の候補をhotkey（初期値`Control+Shift+P`、Fcitx5のaddon設定で変更可能）で
+  固定・解除する。候補の右クリックmenuは、candidate actionに対応するFcitx5
+  （classic UIは5.1.24以降）でbuild・実行した場合に使える
 - ローマ字テーブルのpreset保存・管理と規則の検索
 - 変換確定直後の`Revert` / `Undo`でMozc・Zenzの学習を削除するかを「辞書」tabで設定
   （初期値ON）。学習だけを取り消す`CancelLastLearning` command
@@ -646,7 +655,10 @@ for exact dependencies, attestation, rollback, and uninstall behavior.
   candidates, and Zenz feedback applied to 2–8 segment conversions when it
   aligns uniquely with the existing segments
 - Windows / macOS additions from v1.2.0: pinning a conversion candidate to the
-  top from its context menu (Fcitx5 has no pin UI), a read-only dictionary cost
+  top from its context menu (on Fcitx5 a pinned candidate is marked `固`, the
+  focused candidate is pinned or unpinned with a hotkey, `Control+Shift+P` by
+  default, and the context menu needs a Fcitx5 with candidate actions, 5.1.24
+  or later for the classic UI), a read-only dictionary cost
   inspector, live conversion disabled inside the dictionary tools, follow /
   fixed ruby placement, and a 300% scaling limit; on Windows, the taskbar
   input-mode menu stays usable while the IME is disabled

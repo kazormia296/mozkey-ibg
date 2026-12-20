@@ -674,9 +674,16 @@ ConfigDialog::ConfigDialog()
   InitializeRendererAppearanceControls();
 
 #ifndef _WIN32
-  // Mode indicator is available only on Windows.
-  useModeIndicator->hide();
+  // The indicator themes belong to the Windows renderer.
   modeIndicatorThemeComboBox->hide();
+#if defined(__linux__)
+  // The Fcitx5 front end shows the input mode indicator as text in its input
+  // panel, so the two switches shared with Windows apply there as well.
+  InitializeLinuxModeIndicatorControls();
+#else   // __linux__
+  // Mode indicator is not available on macOS.
+  useModeIndicator->hide();
+#endif  // __linux__
 
   // Preedit display color customization is available only on Windows TSF.
   preeditDisplayColorGroupBox->hide();
@@ -4836,6 +4843,56 @@ void ConfigDialog::UpdateConversionStatusPreview() {
   }
 }
 
+void ConfigDialog::InitializeLinuxModeIndicatorControls() {
+#if defined(__linux__)
+  // useModeIndicator keeps its place in the .ui file.  The focus switch is a
+  // dependent option of it, so both go into one container that takes over
+  // the layout cell of the first.
+  useModeIndicator->setToolTip(StatusUiText(
+      "Shows the input mode for a moment next to the cursor when it changes. "
+      "Fcitx draws it in its input panel. It is not shown while Fcitx's own "
+      "input method information popup is turned off in the Fcitx settings.",
+      "入力モード（あ／A など）を、切り替えたときにカーソルの近くへ短い時間表示します。"
+      "Fcitx の入力パネルに表示します。Fcitx の設定で入力メソッド情報の表示を"
+      "オフにしている場合は表示しません。"));
+  QWidget* parent = useModeIndicator->parentWidget();
+  QLayout* parent_layout = parent != nullptr ? parent->layout() : nullptr;
+  if (parent_layout == nullptr) {
+    return;
+  }
+  auto* container = new QWidget(parent);
+  container->setObjectName(QStringLiteral("modeIndicatorSettingsWidget"));
+  QLayoutItem* replaced =
+      parent_layout->replaceWidget(useModeIndicator, container);
+  if (replaced == nullptr) {
+    // Not managed by this layout after all: leave the checkbox where it is.
+    delete container;
+    return;
+  }
+  delete replaced;
+
+  auto* container_layout = new QVBoxLayout(container);
+  container_layout->setContentsMargins(0, 0, 0, 0);
+  container_layout->setSpacing(6);
+  useModeIndicator->setParent(container);
+  container_layout->addWidget(useModeIndicator);
+  use_mode_indicator_on_focus_ = new QCheckBox(
+      StatusUiText("Also show when a text field gains focus",
+                   "入力箇所がアクティブになったときにも表示する"),
+      container);
+  use_mode_indicator_on_focus_->setObjectName(
+      QStringLiteral("useModeIndicatorOnFocus"));
+  auto* on_focus_row = new QHBoxLayout();
+  on_focus_row->setContentsMargins(20, 0, 0, 0);
+  on_focus_row->addWidget(use_mode_indicator_on_focus_);
+  container_layout->addLayout(on_focus_row);
+  useModeIndicator->show();
+  QObject::connect(useModeIndicator, &QCheckBox::toggled,
+                   use_mode_indicator_on_focus_, &QCheckBox::setEnabled);
+  QWidget::setTabOrder(useModeIndicator, use_mode_indicator_on_focus_);
+#endif  // __linux__
+}
+
 void ConfigDialog::InitializeRendererAppearanceControls() {
   // The section title, reset button, and separator are shared by all
   // desktop platforms; the editor widgets below can remain renderer-specific.
@@ -7178,6 +7235,11 @@ void ConfigDialog::ConvertFromProto(const config::Config &config) {
   SET_CHECKBOX(useJapaneseLayout, use_japanese_layout);
 
   SET_CHECKBOX(useModeIndicator, use_mode_indicator);
+#if defined(__linux__)
+  if (use_mode_indicator_on_focus_ != nullptr) {
+    SET_CHECKBOX(use_mode_indicator_on_focus_, use_mode_indicator_on_focus);
+  }
+#endif  // __linux__
 #ifdef _WIN32
   SET_CHECKBOX(use_mode_indicator_on_focus_, use_mode_indicator_on_focus);
   SetComboCurrentData(
@@ -7506,6 +7568,11 @@ void ConfigDialog::ConvertToProto(config::Config *config) const {
   GET_CHECKBOX(useJapaneseLayout, use_japanese_layout);
 
   GET_CHECKBOX(useModeIndicator, use_mode_indicator);
+#if defined(__linux__)
+  if (use_mode_indicator_on_focus_ != nullptr) {
+    GET_CHECKBOX(use_mode_indicator_on_focus_, use_mode_indicator_on_focus);
+  }
+#endif  // __linux__
 #ifdef _WIN32
   GET_CHECKBOX(use_mode_indicator_on_focus_, use_mode_indicator_on_focus);
   config->set_windows_mode_indicator_theme(
@@ -10213,6 +10280,11 @@ void ConfigDialog::UpdateDependentControls() {
   modeIndicatorThemeComboBox->setEnabled(useModeIndicator->isChecked());
   use_mode_indicator_on_focus_->setEnabled(useModeIndicator->isChecked());
 #endif  // _WIN32
+#if defined(__linux__)
+  if (use_mode_indicator_on_focus_ != nullptr) {
+    use_mode_indicator_on_focus_->setEnabled(useModeIndicator->isChecked());
+  }
+#endif  // __linux__
   UpdateRendererAppearanceControls();
   SelectInputModeSetting(inputModeComboBox->currentIndex());
   SelectLiveConversionSetting(

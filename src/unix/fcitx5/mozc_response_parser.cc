@@ -38,6 +38,17 @@
 #include <fcitx/inputpanel.h>
 #include <fcitx/text.h>
 
+// ActionableCandidateList (actions on a candidate, shown by the classic UI as
+// a context menu since Fcitx 5.1.24) came with this header in Fcitx 5.1.10.
+// Ubuntu 24.04 ships 5.1.7, so the candidate pin menu is compiled only where
+// the interface exists; the pin hotkey works everywhere.
+#if __has_include(<fcitx/candidateaction.h>)
+#include <fcitx/candidateaction.h>
+#define MOZKEY_FCITX5_HAS_CANDIDATE_ACTIONS 1
+#else
+#define MOZKEY_FCITX5_HAS_CANDIDATE_ACTIONS 0
+#endif
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -68,18 +79,29 @@ std::string CreateDescriptionString(const std::string& description) {
   return " [" + description + "]";
 }
 
+// The only action a candidate offers: pin it to the top, or remove its pin.
+constexpr int kCandidatePinActionId = 1;
+
 class MozcCandidateWord final : public CandidateWord {
  public:
   MozcCandidateWord(int id, std::string text, MozcEngine* engine,
-                    bool submit_on_select)
+                    bool submit_on_select,
+                    mozc::commands::SessionCommand pin_command)
       : CandidateWord(Text(std::move(text))),
         id_(id),
         engine_(engine),
-        submit_on_select_(submit_on_select) {}
+        submit_on_select_(submit_on_select),
+        pin_command_(std::move(pin_command)) {}
 
   void select(InputContext* inputContext) const override {
     MozcState* mozc_state = engine_->mozcState(inputContext);
     mozc_state->SelectCandidate(id_, submit_on_select_);
+  }
+
+  // The PIN_CANDIDATE / UNPIN_CANDIDATE request for this candidate, or a
+  // command without a type when the server offers neither.
+  const mozc::commands::SessionCommand& pin_command() const {
+    return pin_command_;
   }
 
  private:
@@ -87,16 +109,26 @@ class MozcCandidateWord final : public CandidateWord {
   MozcEngine* engine_;
   // True for entries of a passive suggestion list: clicking one commits it.
   bool submit_on_select_;
+  mozc::commands::SessionCommand pin_command_;
 };
 
 class MozcCandidateList final : public CandidateList,
-                                public PageableCandidateList {
+                                public PageableCandidateList
+#if MOZKEY_FCITX5_HAS_CANDIDATE_ACTIONS
+    ,
+                                public ActionableCandidateList
+#endif  // MOZKEY_FCITX5_HAS_CANDIDATE_ACTIONS
+{
  public:
   MozcCandidateList(const mozc::commands::CandidateWindow& candidates,
                     InputContext* ic, MozcEngine* engine, bool use_annotation)
       : ic_(ic), engine_(engine) {
     auto* state = engine_->mozcState(ic);
     setPageable(this);
+#if MOZKEY_FCITX5_HAS_CANDIDATE_ACTIONS
+    setActionable(this);
+#endif  // MOZKEY_FCITX5_HAS_CANDIDATE_ACTIONS
+    const bool secure_input = state->IsSecureInput();
     bool index_visible = false;
     if (candidates.has_footer()) {
       const auto& footer = candidates.footer();
@@ -193,7 +225,13 @@ class MozcCandidateList final : public CandidateList,
         }
       }
 
-      if (candidate.has_annotation() && candidate.annotation().has_shortcut()) {
+      if (candidate.pinned()) {
+        // A pinned candidate shows the pin mark where its shortcut would be,
+        // as the Windows candidate window does.  The shortcut keys themselves
+        // are unchanged.
+        labels_.emplace_back(std::string(kPinnedCandidateMark) + " ");
+      } else if (candidate.has_annotation() &&
+                 candidate.annotation().has_shortcut()) {
         labels_.emplace_back(candidate.annotation().shortcut() + ". ");
       } else if (index_visible) {
         labels_.emplace_back(std::to_string(i + 1) + ". ");
@@ -206,8 +244,18 @@ class MozcCandidateList final : public CandidateList,
         id = candidate.id();
         DCHECK_NE(kBadCandidateId, id) << "Unexpected id is passed.";
       }
+      // What the server offers for this candidate: pin, unpin or nothing.
+      // The command carries the raw candidate value, not the decorated text
+      // shown in the list.
+      mozc::commands::SessionCommand pin_command;
+      BuildCandidatePinCommand(candidates, candidate, secure_input,
+                               &pin_command);
+      if (is_current) {
+        // The pin hotkey acts on the focused candidate.
+        state->SetFocusedCandidatePinCommand(pin_command);
+      }
       candidateWords_.emplace_back(std::make_unique<MozcCandidateWord>(
-          id, value, engine, submit_on_select));
+          id, value, engine, submit_on_select, std::move(pin_command)));
     }
   }
 
@@ -239,12 +287,64 @@ class MozcCandidateList final : public CandidateList,
 
   bool usedNextBefore() const override { return true; }
 
+#if MOZKEY_FCITX5_HAS_CANDIDATE_ACTIONS
+  // ActionableCandidateList: "Pin to top" / "Unpin" on a candidate of a
+  // conversion list, the context menu of the Windows candidate window.
+  bool hasAction(const CandidateWord& candidate) const override {
+    const MozcCandidateWord* word = FindWord(candidate);
+    return word != nullptr && word->pin_command().has_type();
+  }
+
+  std::vector<CandidateAction> candidateActions(
+      const CandidateWord& candidate) const override {
+    std::vector<CandidateAction> actions;
+    const MozcCandidateWord* word = FindWord(candidate);
+    if (word == nullptr || !word->pin_command().has_type()) {
+      return actions;
+    }
+    CandidateAction action;
+    action.setId(kCandidatePinActionId);
+    action.setText(word->pin_command().type() ==
+                           mozc::commands::SessionCommand::UNPIN_CANDIDATE
+                       ? _("Unpin")
+                       : _("Pin to top"));
+    actions.push_back(std::move(action));
+    return actions;
+  }
+
+  void triggerAction(const CandidateWord& candidate, int id) override {
+    const MozcCandidateWord* word = FindWord(candidate);
+    if (id != kCandidatePinActionId || word == nullptr ||
+        !word->pin_command().has_type()) {
+      return;
+    }
+    // The reply replaces this list.  Take what is needed out of it first and
+    // touch no member afterwards.
+    const mozc::commands::SessionCommand pin_command = word->pin_command();
+    MozcState* mozc_state = engine_->mozcState(ic_);
+    mozc_state->SendCandidatePinCommand(pin_command);
+  }
+#endif  // MOZKEY_FCITX5_HAS_CANDIDATE_ACTIONS
+
  private:
   void checkIndex(int idx) const {
     if (idx < 0 && idx >= size()) {
       throw std::invalid_argument("invalid index");
     }
   }
+
+#if MOZKEY_FCITX5_HAS_CANDIDATE_ACTIONS
+  // The entry of this list that `candidate` is, or nullptr for a candidate of
+  // another list.
+  const MozcCandidateWord* FindWord(const CandidateWord& candidate) const {
+    for (const auto& word : candidateWords_) {
+      if (word.get() == &candidate) {
+        return word.get();
+      }
+    }
+    return nullptr;
+  }
+#endif  // MOZKEY_FCITX5_HAS_CANDIDATE_ACTIONS
 
   InputContext* ic_;
   MozcEngine* engine_;
@@ -253,7 +353,7 @@ class MozcCandidateList final : public CandidateList,
   bool hasNext_ = false;
   CandidateLayoutHint layout_ = CandidateLayoutHint::Vertical;
   int cursor_ = -1;
-  std::vector<std::unique_ptr<CandidateWord>> candidateWords_;
+  std::vector<std::unique_ptr<MozcCandidateWord>> candidateWords_;
 };
 
 }  // namespace
@@ -349,6 +449,8 @@ bool MozcResponseParser::ParseResponseInternal(
     bool allow_immediate_callback) const {
   auto* mozc_state = engine_->mozcState(ic);
   mozc_state->SetUsage("", "");
+  // Set again by the candidate list of this response, if it has one.
+  mozc_state->SetFocusedCandidatePinCommand(mozc::commands::SessionCommand());
 
   UpdateDeletionRange(response, ic);
 

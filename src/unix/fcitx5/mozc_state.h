@@ -44,6 +44,7 @@
 
 #include "protocol/commands.pb.h"
 #include "protocol/config.pb.h"
+#include "unix/fcitx5/display_status.h"
 #include "unix/fcitx5/mozc_client_interface.h"
 #include "unix/fcitx5/raw_reading_recovery.h"
 
@@ -83,7 +84,10 @@ class MozcState : public InputContextProperty {
   // (`submit`); any other candidate is only selected.
   void SelectCandidate(int32_t id, bool submit = false);
   void Reset();
-  void FocusIn();
+  // `event` is the activation event: the input mode indicator is shown when
+  // the input context got the focus, not when the user switched to this input
+  // method (Fcitx announces the input method itself then).
+  void FocusIn(const InputContextEvent& event);
   void FocusOut(const InputContextEvent& event);
   void CapabilityAboutToChange();
   void CapabilityChanged();
@@ -137,6 +141,17 @@ class MozcState : public InputContextProperty {
                    mozc::commands::Output* new_output);
 
   void SetUsage(const std::string& title, const std::string& description);
+
+  // The PIN_CANDIDATE / UNPIN_CANDIDATE request for the focused candidate of
+  // the list on the screen, or a command without a type when the focused
+  // candidate offers none.  Set by the parser; used by the pin hotkey.
+  void SetFocusedCandidatePinCommand(
+      const mozc::commands::SessionCommand& command);
+  // Sends a PIN_CANDIDATE / UNPIN_CANDIDATE request built by
+  // BuildCandidatePinCommand() and redraws from the reply.  The server
+  // validates the request against its own state and answers with the current
+  // list either way.  Nothing is sent in secure input.
+  void SendCandidatePinCommand(const mozc::commands::SessionCommand& command);
 
   void DrawAll();
 
@@ -240,6 +255,19 @@ class MozcState : public InputContextProperty {
   // True while a preedit or a candidate list is shown for this context.
   bool HasVisibleComposition() const;
 
+  // Input mode indicator ("あ" / "A" next to the caret, as on Windows).  It
+  // is drawn in the aux line for kModeIndicatorDurationUsec and only while
+  // the panel shows nothing else.
+  // Applies the settings and shows the indicator; for kFocusIn after a short
+  // delay, because the application reports the caret position only after the
+  // focus event.
+  void RequestModeIndicator(ModeIndicatorTrigger trigger);
+  void DrawModeIndicator();
+  void HideModeIndicator();
+  // Forgets the indicator without touching the panel; for callers that reset
+  // or redraw the panel themselves.  A pending kFocusIn request is kept.
+  void ForgetVisibleModeIndicator();
+
   void ClearAll();
   void DrawPreeditInfo();
   void DrawAux();
@@ -262,6 +290,16 @@ class MozcState : public InputContextProperty {
   bool displayUsage_ = false;
   bool show_live_conversion_reading_ = true;
   bool show_conversion_status_ = true;
+  // Config.use_mode_indicator / use_mode_indicator_on_focus.
+  bool use_mode_indicator_ = true;
+  bool use_mode_indicator_on_focus_ = true;
+  // True while the aux line shows the input mode indicator and nothing else.
+  bool mode_indicator_visible_ = false;
+  // The indicator text drawn last.
+  std::string mode_indicator_text_;
+  // The delayed kFocusIn request, and the timer that takes the indicator off.
+  std::unique_ptr<fcitx::EventSourceTime> mode_indicator_show_timer_;
+  std::unique_ptr<fcitx::EventSourceTime> mode_indicator_hide_timer_;
   mozc::config::Config::ConversionStatusIndicatorLabel
       conversion_status_label_style_ =
           mozc::config::Config::CONVERSION_STATUS_FULL_LABEL;
@@ -276,6 +314,8 @@ class MozcState : public InputContextProperty {
   std::string url_;  // URL to be opened by a browser.
   std::string description_;
   std::string title_;
+  // See SetFocusedCandidatePinCommand().
+  mozc::commands::SessionCommand focused_candidate_pin_command_;
 
   // Pending delayed session commands, keyed by SessionCommand::CommandType.
   mutable std::map<int, std::unique_ptr<fcitx::EventSourceTime>>

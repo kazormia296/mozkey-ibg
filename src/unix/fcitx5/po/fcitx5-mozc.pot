@@ -137,3 +137,23 @@ msgstr ""
 #: mozc_engine.h:75
 msgid "Vertical candidate list"
 msgstr ""
+
+#: mozc_engine.h
+msgid "Hotkey to pin the focused candidate to the top, or to unpin it"
+msgstr ""
+
+#: mozc_response_parser.cc
+msgid "Pin to top"
+msgstr ""
+
+#: mozc_state.cc mozc_engine.cc
+msgid "Protected input"
+msgstr ""
+
+#: mozc_engine.h
+msgid "Show conversion status even when nothing else is displayed"
+msgstr ""
+
+#: mozc_response_parser.cc
+msgid "Unpin"
+msgstr ""
