@@ -601,7 +601,9 @@ void MozcState::CapabilityChanged() {
 }
 
 bool MozcState::IsSecureInput() const {
-  return ic_->capabilityFlags().test(CapabilityFlag::PasswordOrSensitive);
+  // PasswordOrSensitive is two flags.  test() asks for both of them, which a
+  // plain password field never has.
+  return ic_->capabilityFlags().testAny(CapabilityFlag::PasswordOrSensitive);
 }
 
 bool MozcState::ParseResponse(mozc::commands::Output raw_response,
