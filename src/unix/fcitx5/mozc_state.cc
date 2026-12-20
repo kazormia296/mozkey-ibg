@@ -337,6 +337,10 @@ bool MozcState::ProcessKeyEvent(KeySym sym, uint32_t keycode, KeyStates state,
   if (!is_key_up && focused_candidate_pin_command_.has_type() &&
       engine_->config().pinCandidateKey->isValid() &&
       normalized_key.check(*engine_->config().pinCandidateKey)) {
+    // The key stops here, so the handler never sees it.  Without this it
+    // would take the modifiers of the hotkey for modifiers pressed alone and
+    // send them to the server as a key of their own once they go up.
+    handler_->Clear();
     SendCandidatePinCommand(focused_candidate_pin_command_);
     return true;
   }

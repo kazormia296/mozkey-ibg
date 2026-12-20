@@ -300,7 +300,7 @@ sudo env PREFIX=/usr ../scripts/install_mozkey_linux_bazel
   「自動英字化」と「候補のみ」を選べる
 - 候補を先頭に固定: 通常変換の候補を右クリックして固定・解除（Windows / macOS）。
   固定内容は読みごとにlocalへ保存する。Linux Fcitx5では固定した候補に「固」を表示し、
-  focus中の候補をhotkey（初期値`Control+Alt+P`、Fcitx5のaddon設定で変更可能）で
+  focus中の候補をhotkey（初期値`Control+Shift+P`、Fcitx5のaddon設定で変更可能）で
   固定・解除する。候補の右クリックmenuは、candidate actionに対応するFcitx5
   （classic UIは5.1.24以降）でbuild・実行した場合に使える
 - ローマ字テーブルのpreset保存・管理と規則の検索
@@ -656,7 +656,7 @@ for exact dependencies, attestation, rollback, and uninstall behavior.
   aligns uniquely with the existing segments
 - Windows / macOS additions from v1.2.0: pinning a conversion candidate to the
   top from its context menu (on Fcitx5 a pinned candidate is marked `固`, the
-  focused candidate is pinned or unpinned with a hotkey, `Control+Alt+P` by
+  focused candidate is pinned or unpinned with a hotkey, `Control+Shift+P` by
   default, and the context menu needs a Fcitx5 with candidate actions, 5.1.24
   or later for the classic UI), a read-only dictionary cost
   inspector, live conversion disabled inside the dictionary tools, follow /
