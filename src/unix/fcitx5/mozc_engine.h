@@ -93,6 +93,13 @@ FCITX_CONFIGURATION(
     Option<bool> showConversionStatus{
         this, "ShowConversionStatus",
         _("Show conversion status (Mozc / Zenz) next to the reading"), true};
+    Option<bool> showConversionStatusAlone{
+        this, "ShowConversionStatusAlone",
+        _("Show conversion status even when nothing else is displayed"), false};
+    Option<Key> pinCandidateKey{
+        this, "PinCandidateKey",
+        _("Hotkey to pin the focused candidate to the top, or to unpin it"),
+        Key("Control+Alt+P")};
 
     ExternalOption configTool{this, "ConfigTool", _("Configuration Tool"),
                               toolCommand("--mode=config_dialog")};

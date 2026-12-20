@@ -142,3 +142,23 @@ msgstr "変換ステータス (Mozc / Zenz) を読みの横に表示する"
 #: mozc_engine.h:75
 msgid "Vertical candidate list"
 msgstr "候補を縦に並べる"
+
+#: mozc_engine.h
+msgid "Hotkey to pin the focused candidate to the top, or to unpin it"
+msgstr "フォーカス中の候補を先頭に固定、または固定を解除するホットキー"
+
+#: mozc_response_parser.cc
+msgid "Pin to top"
+msgstr "先頭に固定"
+
+#: mozc_state.cc mozc_engine.cc
+msgid "Protected input"
+msgstr "保護入力"
+
+#: mozc_engine.h
+msgid "Show conversion status even when nothing else is displayed"
+msgstr "ほかに何も表示していないときも変換ステータスを表示する"
+
+#: mozc_response_parser.cc
+msgid "Unpin"
+msgstr "固定を解除"

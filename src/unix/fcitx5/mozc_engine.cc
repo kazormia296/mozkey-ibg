@@ -307,7 +307,7 @@ void MozcEngine::activate(const fcitx::InputMethodEntry& /*entry*/,
                           fcitx::InputContextEvent& event) {
   auto* ic = event.inputContext();
   auto* mozc_state = mozcState(ic);
-  mozc_state->FocusIn();
+  mozc_state->FocusIn(event);
   ic->statusArea().addAction(StatusGroup::InputMethod, &toolAction_);
 }
 void MozcEngine::deactivate(const fcitx::InputMethodEntry& /*entry*/,
@@ -353,7 +353,17 @@ void MozcEngine::save() {
 std::string MozcEngine::subMode(const fcitx::InputMethodEntry& /*entry*/,
                                 fcitx::InputContext& ic) {
   auto* mozc_state = mozcState(&ic);
-  return _(kPropCompositionModes[mozc_state->GetCompositionMode()].description);
+  std::string sub_mode =
+      _(kPropCompositionModes[mozc_state->GetCompositionMode()].description);
+  if (mozc_state->IsSecureInput()) {
+    // Windows draws a shield over the mode icon for private input.  The tray
+    // icon of Fcitx is a themed icon name, so the mark goes into the sub mode
+    // text (tray tooltip, input method information) instead.
+    sub_mode += " (";
+    sub_mode += _("Protected input");
+    sub_mode += ")";
+  }
+  return sub_mode;
 }
 
 std::string MozcEngine::subModeIconImpl(

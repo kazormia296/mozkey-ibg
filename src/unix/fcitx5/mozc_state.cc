@@ -34,9 +34,11 @@
 #include <fcitx-utils/keysym.h>
 #include <fcitx-utils/log.h>
 #include <fcitx-utils/stringutils.h>
+#include <fcitx-utils/textformatflags.h>
 #include <fcitx-utils/utf8.h>
 #include <fcitx/candidatelist.h>
 #include <fcitx/event.h>
+#include <fcitx/globalconfig.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/text.h>
 #include <fcitx/userinterface.h>
@@ -48,6 +50,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "absl/log/check.h"
@@ -86,6 +89,27 @@ mozc::commands::SessionCommand BuildCompositionModeCommand(
 // the server is not contacted.  A delayed command that comes due in that time
 // is looked at again after this delay instead of being sent.
 constexpr uint32_t kUsagePanelRetryDelayMsec = 200;
+
+// The application reports the caret position only after the focus event.
+// Fcitx waits 30 ms before it shows its own input method information on a
+// focus change; the indicator comes a little later, so that it is the one
+// that stays when both are turned on.
+constexpr uint64_t kModeIndicatorFocusDelayUsec = 50 * 1000;
+// How long the input mode indicator stays.  Fcitx shows its input method
+// information for one second; the Windows indicator starts to fade after
+// 850 ms.
+constexpr uint64_t kModeIndicatorDurationUsec = 1000 * 1000;
+
+// Appends the aux line to `text`: the conversion status label as a badge
+// (the highlight colours of the Fcitx theme), everything else as plain text.
+void AppendAuxLine(std::string_view reading, std::string_view status_label,
+                   std::string_view footer, Text* text) {
+  for (AuxSegment& segment : BuildAuxSegments(reading, status_label, footer)) {
+    text->append(std::move(segment.text),
+                 segment.is_status ? TextFormatFlags{TextFormatFlag::HighLight}
+                                   : TextFormatFlags{});
+  }
+}
 
 }  // namespace
 
@@ -129,6 +153,8 @@ void MozcState::UpdatePreeditMethod() {
   show_conversion_status_ = config.show_conversion_status_indicator();
   conversion_status_label_style_ =
       config.conversion_status_indicator_style().label();
+  use_mode_indicator_ = config.use_mode_indicator();
+  use_mode_indicator_on_focus_ = config.use_mode_indicator_on_focus();
   std::string error;
   mozc::commands::Output raw_response;
   mozc::commands::CompositionMode mode = composition_mode_;
@@ -306,6 +332,15 @@ bool MozcState::ProcessKeyEvent(KeySym sym, uint32_t keycode, KeyStates state,
     }
   }
 
+  // The pin hotkey acts on the focused candidate and only where the server
+  // offers a pin or an unpin for it; anywhere else the key is an ordinary key.
+  if (!is_key_up && focused_candidate_pin_command_.has_type() &&
+      engine_->config().pinCandidateKey->isValid() &&
+      normalized_key.check(*engine_->config().pinCandidateKey)) {
+    SendCandidatePinCommand(focused_candidate_pin_command_);
+    return true;
+  }
+
   if (!ApplyInitialModeForCurrentClient()) {
     return false;
   }
@@ -425,7 +460,7 @@ bool MozcState::Paging(bool prev) {
 }
 
 // This function is called when the ic gets focus.
-void MozcState::FocusIn() {
+void MozcState::FocusIn(const InputContextEvent& event) {
   MOZC_VLOG(1) << "MozcState::FocusIn()";
 
   raw_reading_recovery_.ResetSessionBoundary();
@@ -435,6 +470,9 @@ void MozcState::FocusIn() {
   UpdatePreeditMethod();
   ApplyInitialModeForCurrentClient();
   DrawAll();
+  if (event.type() == EventType::InputContextFocusIn) {
+    RequestModeIndicator(ModeIndicatorTrigger::kFocusIn);
+  }
 }
 
 bool MozcState::ApplyInitialModeForCurrentClient() {
@@ -516,6 +554,7 @@ void MozcState::FocusOut(const InputContextEvent& event) {
   }
   // The reply must not arm a callback for a context that lost focus.
   CancelDelayedSessionCommands();
+  mode_indicator_show_timer_.reset();
   ClearAll();  // just in case.
   DrawAll();
   engine_->instance()->resetCompose(ic_);
@@ -539,6 +578,7 @@ void MozcState::CapabilityAboutToChange() {
   title_.clear();
   description_.clear();
   handler_->Clear();
+  mode_indicator_show_timer_.reset();
   ClearAll();
   DrawAll();
   engine_->instance()->resetCompose(ic_);
@@ -552,6 +592,8 @@ void MozcState::CapabilityChanged() {
   UpdatePreeditMethod();
   ApplyInitialModeForCurrentClient();
   DrawAll();
+  // The sub mode text carries the secure input mark.
+  engine_->compositionModeUpdated(ic_);
 }
 
 bool MozcState::IsSecureInput() const {
@@ -585,9 +627,8 @@ bool MozcState::ParseResponse(mozc::commands::Output raw_response,
   } else {
     last_display_signature_ = DisplaySignature(raw_response);
   }
-  if (oldMode != composition_mode_ && aux_.empty() && preedit_.empty() &&
-      !ic_->inputPanel().candidateList()) {
-    engine_->instance()->showInputMethodInformation(ic_);
+  if (oldMode != composition_mode_) {
+    RequestModeIndicator(ModeIndicatorTrigger::kModeChanged);
   }
   return consumed;
 }
@@ -760,6 +801,10 @@ void MozcState::ClearAll() {
   SetAuxString("");
   SetLiveConversionReading("");
   SetConversionStatusLabel("");
+  // The panel is reset below, which takes the indicator and the candidate
+  // list the pin request belongs to with it.
+  ForgetVisibleModeIndicator();
+  focused_candidate_pin_command_.Clear();
   ic_->inputPanel().reset();
   url_.clear();
 }
@@ -770,17 +815,29 @@ void MozcState::DrawAll() {
   const bool client_preedit =
       ic_->capabilityFlags().test(CapabilityFlag::Preedit);
   // The label is on only when both the Mozc setting shared with the other
-  // platforms and the Fcitx option allow it, and only next to something the
-  // panel shows anyway: a user who turned the reading off must not get a
-  // popup that says nothing but "Mozc" while typing.
+  // platforms and the Fcitx option allow it.  By default it is shown only
+  // next to something the panel shows anyway: a user who turned the reading
+  // off must not get a popup that says nothing but "Mozc" while typing.  The
+  // Fcitx option "ShowConversionStatusAlone" lifts that rule, which is what
+  // the Windows badge does.
+  const bool status_label_has_host = StatusLabelHasHost(
+      !reading.empty(), !aux_.empty(),
+      /*panel_shows_preedit=*/!client_preedit && !preedit_.empty());
   const std::string status_label =
       (show_conversion_status_ && *engine_->config().showConversionStatus &&
-       StatusLabelHasHost(!reading.empty(), !aux_.empty(),
-                          /*panel_shows_preedit=*/!client_preedit &&
-                              !preedit_.empty()))
+       ShouldShowStatusLabel(status_label_has_host,
+                             *engine_->config().showConversionStatusAlone))
           ? conversion_status_label_
           : std::string();
-  const std::string aux = BuildAuxText(reading, status_label, aux_);
+  Text aux;
+  AppendAuxLine(reading, status_label, aux_, &aux);
+  if (mode_indicator_visible_ && (!aux.empty() || HasVisibleComposition())) {
+    // Something else takes the panel over.  Callers normally went through
+    // ClearAll() already; this keeps the indicator from staying next to a
+    // composition on the paths that did not.
+    ForgetVisibleModeIndicator();
+    ic_->inputPanel().setAuxUp(Text());
+  }
   if (client_preedit) {
     Text preedit = preedit_;
     if (*engine_->config().preeditCursorPositionAtBeginning) {
@@ -788,7 +845,7 @@ void MozcState::DrawAll() {
     }
     ic_->inputPanel().setClientPreedit(preedit);
     if (!aux.empty()) {
-      ic_->inputPanel().setAuxUp(Text(aux));
+      ic_->inputPanel().setAuxUp(aux);
     }
   } else {
     Text preedit = preedit_;
@@ -797,19 +854,99 @@ void MozcState::DrawAll() {
       // reading itself; do not print the same kana twice on one line.
       const bool duplicate_reading = reading_is_before_live_conversion_ &&
                                      reading == preedit_.toString();
-      const std::string panel_aux =
-          duplicate_reading ? BuildAuxText("", status_label, aux_) : aux;
-      if (!panel_aux.empty()) {
+      const std::string_view panel_reading =
+          duplicate_reading ? std::string_view() : std::string_view(reading);
+      if (!BuildAuxText(panel_reading, status_label, aux_).empty()) {
         preedit.append(" ");
-        preedit.append(panel_aux);
+        AppendAuxLine(panel_reading, status_label, aux_, &preedit);
       }
       ic_->inputPanel().setPreedit(preedit);
     } else if (!aux.empty()) {
-      ic_->inputPanel().setAuxUp(Text(aux));
+      ic_->inputPanel().setAuxUp(aux);
     }
   }
   ic_->updatePreedit();
   ic_->updateUserInterface(UserInterfaceComponent::InputPanel);
+}
+
+void MozcState::RequestModeIndicator(ModeIndicatorTrigger trigger) {
+  mode_indicator_show_timer_.reset();
+  // Config.use_mode_indicator(_on_focus) are the settings shared with
+  // Windows.  Fcitx's own "show input method information" option is honoured
+  // on top of them: a user who turned that off wants no such popup at all.
+  if (!ModeIndicatorEnabledFor(trigger, use_mode_indicator_,
+                               use_mode_indicator_on_focus_) ||
+      !engine_->instance()->globalConfig().showInputMethodInformation()) {
+    return;
+  }
+  if (trigger != ModeIndicatorTrigger::kFocusIn) {
+    DrawModeIndicator();
+    return;
+  }
+  const uint64_t focus_epoch = focus_epoch_;
+  mode_indicator_show_timer_ = engine_->instance()->eventLoop().addTimeEvent(
+      CLOCK_MONOTONIC,
+      fcitx::now(CLOCK_MONOTONIC) + kModeIndicatorFocusDelayUsec, 0,
+      [this, focus_epoch](fcitx::EventSourceTime* /*timer*/,
+                          uint64_t /*usec*/) {
+        // Keeps the running timer alive until this handler returns.
+        const std::unique_ptr<fcitx::EventSourceTime> timer_keeper =
+            std::move(this->mode_indicator_show_timer_);
+        if (focus_epoch == this->focus_epoch_) {
+          this->DrawModeIndicator();
+        }
+        return false;
+      });
+}
+
+void MozcState::DrawModeIndicator() {
+  // The indicator never covers a composition, a candidate list, an error
+  // message or the usage panel, and it is never shown for a context that lost
+  // the focus in the meantime.
+  if (!ic_->hasFocus() || displayUsage_ || HasVisibleComposition() ||
+      !aux_.empty()) {
+    return;
+  }
+  mode_indicator_text_ = BuildModeIndicatorText(
+      composition_mode_, IsSecureInput(), _("Protected input"));
+  if (mode_indicator_text_.empty()) {
+    return;
+  }
+  ic_->inputPanel().setAuxUp(Text(mode_indicator_text_));
+  ic_->updateUserInterface(UserInterfaceComponent::InputPanel);
+  mode_indicator_visible_ = true;
+  mode_indicator_hide_timer_ = engine_->instance()->eventLoop().addTimeEvent(
+      CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + kModeIndicatorDurationUsec,
+      0, [this](fcitx::EventSourceTime* /*timer*/, uint64_t /*usec*/) {
+        // Keeps the running timer alive until this handler returns.
+        const std::unique_ptr<fcitx::EventSourceTime> timer_keeper =
+            std::move(this->mode_indicator_hide_timer_);
+        this->HideModeIndicator();
+        return false;
+      });
+}
+
+void MozcState::HideModeIndicator() {
+  mode_indicator_hide_timer_.reset();
+  if (!mode_indicator_visible_) {
+    return;
+  }
+  mode_indicator_visible_ = false;
+  // While the flag is set the aux line holds the indicator and nothing else:
+  // every other writer of the panel in this class calls
+  // ForgetVisibleModeIndicator().  Fcitx itself can write the aux line too
+  // (its input method information), so only the indicator's own text is
+  // taken off.
+  if (ic_->inputPanel().auxUp().toString() != mode_indicator_text_) {
+    return;
+  }
+  ic_->inputPanel().setAuxUp(Text());
+  ic_->updateUserInterface(UserInterfaceComponent::InputPanel);
+}
+
+void MozcState::ForgetVisibleModeIndicator() {
+  mode_indicator_hide_timer_.reset();
+  mode_indicator_visible_ = false;
 }
 
 void MozcState::OpenUrl() {
@@ -833,9 +970,41 @@ void MozcState::SetUsage(const std::string& title,
   description_ = description;
 }
 
+void MozcState::SetFocusedCandidatePinCommand(
+    const mozc::commands::SessionCommand& command) {
+  focused_candidate_pin_command_ = command;
+}
+
+void MozcState::SendCandidatePinCommand(
+    const mozc::commands::SessionCommand& command) {
+  // `command` can belong to the candidate list or to the member that the
+  // reply replaces; work on a copy.
+  const mozc::commands::SessionCommand pin_command = command;
+  const bool is_pin_command =
+      pin_command.has_type() &&
+      (pin_command.type() == mozc::commands::SessionCommand::PIN_CANDIDATE ||
+       pin_command.type() == mozc::commands::SessionCommand::UNPIN_CANDIDATE);
+  if (!is_pin_command || IsSecureInput()) {
+    return;
+  }
+  std::string error;
+  mozc::commands::Output raw_response;
+  if (!TrySendRawCommand(pin_command, &raw_response, &error)) {
+    // Nothing reached the server.  The list on the screen is still the one
+    // the server holds, so it is left as it is.
+    LOG(ERROR) << "Candidate pin command failed. error=" << error;
+    return;
+  }
+  // The server answers with the current composition and candidate list,
+  // whether it accepted the request or not.
+  ParseResponse(std::move(raw_response));
+}
+
 void MozcState::DisplayUsage() {
   displayUsage_ = true;
   last_display_signature_.clear();
+  ForgetVisibleModeIndicator();
+  focused_candidate_pin_command_.Clear();
 
   ic_->inputPanel().reset();
   auto candidateList = std::make_unique<DisplayOnlyCandidateList>();
@@ -860,6 +1029,7 @@ MozcClientInterface* MozcState::GetClient() const {
 void MozcState::ReleaseClient() {
   // A delayed command belongs to the session that asked for it.
   CancelDelayedSessionCommands();
+  focused_candidate_pin_command_.Clear();
   raw_reading_recovery_.ResetSessionBoundary();
   client_.reset();
   initial_mode_client_generation_ = 0;
