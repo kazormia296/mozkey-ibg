@@ -113,6 +113,8 @@ class ConfigDialog : public QDialog, private Ui::ConfigDialog {
       const config::Config& config, config::Config* committed);
   void ConvertToProto(config::Config *config) const;
   void InitializeRendererAppearanceControls();
+  // Linux: the input mode indicator switches of the Fcitx5 front end.
+  void InitializeLinuxModeIndicatorControls();
   void UpdateConversionStatusPreview();
   void InitializeWindowsImeIconStyleControls();
   void ConvertRendererAppearanceFromProto(const config::Config &config);
