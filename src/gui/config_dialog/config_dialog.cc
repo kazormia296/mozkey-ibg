@@ -4909,8 +4909,10 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
     reset_button->setMinimumHeight(24);
 #if defined(__linux__)
     reset_button->setToolTip(StatusUiText(
-        "Reset candidate and suggestion appearance (ruby is unavailable)",
-        "候補とサジェストの外観を初期化します（ルビは未対応）"));
+        "Reset candidate and suggestion appearance (the reading display has "
+        "no appearance settings)",
+        "候補とサジェストの外観を初期化します（読みの表示には外観の設定が"
+        "ありません）"));
 #else
     reset_button->setToolTip(tr(
         "Reset candidate, suggestion, and ruby window appearance to defaults"));
@@ -4936,7 +4938,9 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
   // A single scroll area for the settings belongs INSIDE each platform tab.
   // Keeping the preview OUTSIDE that area makes it visible as colors/shadows
   // are edited and avoids nested scrolling with inputAppearanceScrollArea.
-  // Ruby controls are omitted until a Linux ruby renderer actually exists.
+  // Linux has no ruby window drawn by Mozkey: the Fcitx5 front end hands the
+  // live conversion reading to Fcitx5, which draws it, so there is nothing to
+  // style here.
   auto* linux_group = new QWidget(inputAppearanceTab);
   linux_group->setObjectName(QStringLiteral("linuxRendererAppearanceGroupBox"));
   auto* layout = new QVBoxLayout(linux_group);
@@ -5010,16 +5014,23 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
                       StatusUiText("Candidate window", "候補ウィンドウ"));
   linux_window_tabs->addTab(suggestion_page,
                       StatusUiText("Suggestion window", "サジェストウィンドウ"));
-  // Keep the third tab discoverable, as on Windows/macOS, but never expose
-  // controls for a renderer that Linux Qt does not implement yet.
+  // Keep the third tab discoverable, as on Windows/macOS.  The reading is
+  // implemented on Linux, but Fcitx5 draws it (see MozcState::DrawAll), so
+  // say that it exists and which option controls it instead of exposing
+  // appearance controls that nothing would read.
   auto* ruby_page = new QWidget(linux_window_tabs);
   ruby_page->setObjectName(QStringLiteral("rubyWindowAppearanceTab"));
   auto* ruby_layout = new QVBoxLayout(ruby_page);
-  auto* ruby_notice = new QLabel(StatusUiText(
-      "Ruby window rendering is not implemented in Linux Qt yet. "
-      "This page has no editable settings.",
-      "Linux版のQtレンダラーでは、ルビウィンドウはまだ未実装です。"
-      "この画面では設定を変更できません。"), ruby_page);
+  auto* ruby_notice = new QLabel(
+      StatusUiText(
+          "On Linux, Fcitx5 shows the typed reading near the text being "
+          "composed during live conversion. Turn it on or off with \"%1\". "
+          "Fcitx5 draws it, so this page has no appearance settings.",
+          "Linux では、ライブ変換中の読みを Fcitx5 が入力中の文字の近くに"
+          "表示します。表示の有無は「%1」で切り替えられます。Fcitx5 が描く"
+          "ため、この画面で変更できる外観の設定はありません。")
+          .arg(showLiveConversionRubyWindow->text()),
+      ruby_page);
   ruby_notice->setWordWrap(true);
   ruby_layout->addWidget(ruby_notice);
   ruby_layout->addStretch();
