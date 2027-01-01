@@ -162,3 +162,28 @@ msgstr "ほかに何も表示していないときも変換ステータスを表
 #: mozc_response_parser.cc
 msgid "Unpin"
 msgstr "固定を解除"
+
+#: mozc_engine.h
+msgid "Mozkey IbG settings (live conversion, Zenz, keymap, etc.)"
+msgstr "Mozkey IbG の設定 (ライブ変換、Zenz、キー設定など)"
+
+#: mozc_engine.h
+msgid ""
+"Opens the Mozkey IbG settings window.\n"
+"Live conversion, Zenz, the keymap and dictionaries are set there."
+msgstr ""
+"Mozkey IbG の設定ウィンドウを開きます。\n"
+"ライブ変換、Zenz、キー設定、辞書などはそちらで設定します。"
+
+#: mozc_engine.h
+msgid "Open the settings window"
+msgstr "設定ウィンドウを開く"
+
+#: mozc_engine.cc
+msgid "Open Mozkey IbG settings"
+msgstr "Mozkey IbG の設定を開く"
+
+#: mozc_engine.cc
+msgid ""
+"Open the Mozkey IbG settings window (live conversion, Zenz, keymap, etc.)"
+msgstr "Mozkey IbG の設定ウィンドウを開く (ライブ変換、Zenz、キー設定など)"

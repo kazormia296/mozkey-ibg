@@ -157,3 +157,26 @@ msgstr ""
 #: mozc_response_parser.cc
 msgid "Unpin"
 msgstr ""
+
+#: mozc_engine.h
+msgid "Mozkey IbG settings (live conversion, Zenz, keymap, etc.)"
+msgstr ""
+
+#: mozc_engine.h
+msgid ""
+"Opens the Mozkey IbG settings window.\n"
+"Live conversion, Zenz, the keymap and dictionaries are set there."
+msgstr ""
+
+#: mozc_engine.h
+msgid "Open the settings window"
+msgstr ""
+
+#: mozc_engine.cc
+msgid "Open Mozkey IbG settings"
+msgstr ""
+
+#: mozc_engine.cc
+msgid ""
+"Open the Mozkey IbG settings window (live conversion, Zenz, keymap, etc.)"
+msgstr ""
