@@ -340,6 +340,20 @@ mozc_cc_library(
 )
 
 mozc_cc_test(
+    name = "mozc_engine_config_test",
+    size = "small",
+    srcs = [
+        "mozc_engine_config_test.cc",
+    ],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        ":mozc_engine",
+        "//testing:gunit_main",
+        "@fcitx5",
+    ],
+)
+
+mozc_cc_test(
     name = "mozc_state_test",
     size = "small",
     srcs = [

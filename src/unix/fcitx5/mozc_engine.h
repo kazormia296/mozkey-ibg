@@ -41,6 +41,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "base/file_util.h"
@@ -68,12 +69,71 @@ FCITX_CONFIG_ENUM_NAME_WITH_I18N(CompositionMode, N_("Direct"), N_("Hiragana"),
                                  N_("Full Katakana"), N_("Half ASCII"),
                                  N_("Full ASCII"), N_("Half Katakana"));
 
+// An ExternalOption whose button has a tooltip.  ExternalOption takes no
+// annotation, so the "Tooltip" property that fcitx5-configtool and the KDE
+// settings module read is added to the description here.
+class ExternalOptionWithToolTip : public ExternalOption {
+ public:
+  ExternalOptionWithToolTip(Configuration* parent, std::string path,
+                            std::string description, std::string uri,
+                            std::string tooltip)
+      : ExternalOption(parent, std::move(path), std::move(description),
+                       std::move(uri)),
+        tooltip_(std::move(tooltip)) {}
+
+  void dumpDescription(RawConfig& config) const override {
+    ExternalOption::dumpDescription(config);
+    config.setValueByPath("Tooltip", tooltip_);
+  }
+
+ private:
+  std::string tooltip_;
+};
+
+// For an option that only lays the page out and has no value: it is kept
+// out of the saved configuration file.
+struct NoSaveAnnotation {
+  bool skipDescription() { return false; }
+  bool skipSave() { return true; }
+  void dumpDescription(RawConfig& /*config*/) const {}
+};
+
+inline std::string MozcToolCommand(const char* arg) {
+  return stringutils::concat(
+      mozc::FileUtil::JoinPath(mozc::SystemUtil::GetServerDirectory(),
+                               "mozc_tool"),
+      " ", arg);
+}
+
+// The entrance to the Mozkey settings window, as a group of its own.  The
+// configuration tools draw a nested configuration as a titled box
+// (fcitx5-configtool) or under a section heading (the KDE module), which is
+// the most visible form an addon can ask for: the size and the look of the
+// button itself belong to the tools.
 FCITX_CONFIGURATION(
-    MozcEngineConfig, const std::string toolPath_ = mozc::FileUtil::JoinPath(
-                          mozc::SystemUtil::GetServerDirectory(), "mozc_tool");
-    std::string toolCommand(const char* arg) {
-      return stringutils::concat(toolPath_, " ", arg);
-    }
+    MozcSettingsWindowConfig,
+    ExternalOptionWithToolTip configTool{
+        this, "ConfigTool", _("Open the settings window"),
+        MozcToolCommand("--mode=config_dialog"),
+        // Two short lines: the tools draw a plain-text tooltip on one line
+        // unless it has a line break.
+        _("Opens the Mozkey IbG settings window.\n"
+          "Live conversion, Zenz, the keymap and dictionaries are set "
+          "there.")};);
+
+FCITX_CONFIGURATION(
+    MozcEngineConfig,
+    // The entrance to the Mozkey settings window comes first.  Live
+    // conversion, Zenz, the keymap and the other conversion settings live in
+    // that window, not on this page.  As a generic button at the bottom of
+    // the page, labelled "Configuration Tool", it was overlooked (issue #54).
+    // Fcitx lays the options out in declaration order, and the title of the
+    // group says what is behind the button.
+    Option<MozcSettingsWindowConfig, NoConstrain<MozcSettingsWindowConfig>,
+           DefaultMarshaller<MozcSettingsWindowConfig>, NoSaveAnnotation>
+        settingsWindow{
+            this, "SettingsWindow",
+            _("Mozkey IbG settings (live conversion, Zenz, keymap, etc.)")};
 
     OptionWithAnnotation<CompositionMode, CompositionModeI18NAnnotation>
         initialMode{this, "InitialMode", _("Initial Mode"),
@@ -103,14 +163,12 @@ FCITX_CONFIGURATION(
         _("Hotkey to pin the focused candidate to the top, or to unpin it"),
         Key("Control+Shift+P")};
 
-    ExternalOption configTool{this, "ConfigTool", _("Configuration Tool"),
-                              toolCommand("--mode=config_dialog")};
     ExternalOption dictTool{this, "Dictionary Tool", _("Dictionary Tool"),
-                            toolCommand("--mode=dictionary_tool")};
+                            MozcToolCommand("--mode=dictionary_tool")};
     ExternalOption addTool{this, "Add Word", _("Add Word"),
-                           toolCommand("--mode=word_register_dialog")};
+                           MozcToolCommand("--mode=word_register_dialog")};
     ExternalOption aboutTool{this, "About Mozkey", _("About Mozkey"),
-                             toolCommand("--mode=about_dialog")};);
+                             MozcToolCommand("--mode=about_dialog")};);
 
 class MozcModeSubAction : public SimpleAction {
  public:
