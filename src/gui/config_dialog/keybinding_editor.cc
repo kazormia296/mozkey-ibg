@@ -666,6 +666,16 @@ KeyBindingEditor::KeyBindingEditor(QWidget *parent, QWidget *trigger_parent)
   KeyBindingLineEdit->setContextMenuPolicy(Qt::NoContextMenu);
   KeyBindingLineEdit->setMaxLength(32);
   KeyBindingLineEdit->setAttribute(Qt::WA_InputMethodEnabled, false);
+#if defined(__linux__)
+  // The attribute alone does not keep an input method away from a QLineEdit:
+  // QLineEdit answers the Qt::ImEnabled query with "enabled and not
+  // read-only" whatever the attribute says, so Qt still reports the field as
+  // accepting input methods.  The IME then takes Muhenkan, Henkan and the
+  // other keys it handles before this dialog can capture them.  The field
+  // only shows the captured binding (KeyBindingFilter consumes every key
+  // press and sets the text), so make it read-only.
+  KeyBindingLineEdit->setReadOnly(true);
+#endif  // __linux__
 
 #ifdef _WIN32
   ::ImmAssociateContext(reinterpret_cast<HWND>(KeyBindingLineEdit->winId()), 0);
