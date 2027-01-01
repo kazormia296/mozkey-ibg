@@ -181,6 +181,21 @@ MozcEngine::MozcEngine(Instance* instance)
   toolAction_.setLongText(_("Mozkey IbG Settings"));
   toolAction_.setIcon("fcitx_mozkey_ibg_tool");
 
+  // Listed next to toolAction_ in the status area.  An action without a menu
+  // is run as soon as it is picked, so the settings window is one click away
+  // in the panel menu (for instance the GNOME kimpanel extension) and in the
+  // tray menu.
+  instance_->userInterfaceManager().registerAction("mozkey-ibg-settings-window",
+                                                   &settingsWindowAction_);
+  settingsWindowAction_.setShortText(_("Open Mozkey IbG settings"));
+  settingsWindowAction_.setLongText(
+      _("Open the Mozkey IbG settings window (live conversion, Zenz, keymap, "
+        "etc.)"));
+  settingsWindowAction_.setIcon("fcitx_mozkey_ibg_tool");
+  settingsWindowAction_.connect<SimpleAction::Activated>([](InputContext*) {
+    mozc::Process::SpawnMozcProcess("mozc_tool", "--mode=config_dialog");
+  });
+
   int i = 0;
   for (auto& modeAction : modeActions_) {
     instance_->userInterfaceManager().registerAction(
@@ -308,6 +323,7 @@ void MozcEngine::activate(const fcitx::InputMethodEntry& /*entry*/,
   auto* ic = event.inputContext();
   auto* mozc_state = mozcState(ic);
   mozc_state->FocusIn(event);
+  ic->statusArea().addAction(StatusGroup::InputMethod, &settingsWindowAction_);
   ic->statusArea().addAction(StatusGroup::InputMethod, &toolAction_);
 }
 void MozcEngine::deactivate(const fcitx::InputMethodEntry& /*entry*/,

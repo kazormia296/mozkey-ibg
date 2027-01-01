@@ -232,6 +232,10 @@ class MozcEngine final : public InputMethodEngineV2 {
 
   SimpleAction configToolAction_, dictionaryToolAction_, addWordAction_,
       aboutAction_;
+  // A top-level entry of the panel and tray menus that opens the settings
+  // window with one click.  configToolAction_ sits in the submenu of
+  // toolAction_ and takes two.
+  SimpleAction settingsWindowAction_;
   SimpleAction separatorAction_;
   Menu toolMenu_;
   MozcEngineConfig config_;

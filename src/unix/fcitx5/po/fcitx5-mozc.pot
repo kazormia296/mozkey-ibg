@@ -171,3 +171,12 @@ msgstr ""
 #: mozc_engine.h
 msgid "Open the settings window"
 msgstr ""
+
+#: mozc_engine.cc
+msgid "Open Mozkey IbG settings"
+msgstr ""
+
+#: mozc_engine.cc
+msgid ""
+"Open the Mozkey IbG settings window (live conversion, Zenz, keymap, etc.)"
+msgstr ""
