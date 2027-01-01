@@ -4946,6 +4946,35 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
   auto* layout = new QVBoxLayout(linux_group);
   layout->setContentsMargins(8, 4, 8, 6);
   layout->setSpacing(6);
+  // The released Linux packages ship only the Fcitx5 front end.  Fcitx5 draws
+  // the candidate list itself and the addon reads none of the settings on
+  // this tab; they reach only Mozkey's own Qt renderer, which is installed
+  // with the source-built IBus front end.  The client starts the renderer from
+  // this same path, so when the file is missing nothing consumes the settings.
+  // Say so instead of hiding them: the values are still saved, and the same
+  // window serves an installation that has the renderer.
+  const std::string renderer_path = SystemUtil::GetRendererPath();
+  if (renderer_path.empty() ||
+      !QFileInfo::exists(QString::fromStdString(renderer_path))) {
+    auto* unused_notice = new QLabel(
+        StatusUiText(
+            "The settings on this tab are not applied in this installation. "
+            "With the Fcitx5 front end, Fcitx5 draws the candidate list, so "
+            "change its look in the Fcitx5 theme settings. These settings "
+            "take effect only where Mozkey's own candidate window (the IBus "
+            "build) is installed.",
+            "このインストールでは、このタブの設定は表示に反映されません。"
+            "Fcitx5 版では候補リストを Fcitx5 が描くため、見た目は Fcitx5 の"
+            "テーマ設定で変更します。このタブの設定が使われるのは、Mozkey "
+            "自身の候補ウィンドウ（IBus 版）を入れている場合だけです。"),
+        linux_group);
+    unused_notice->setObjectName(
+        QStringLiteral("linuxRendererAppearanceUnusedNotice"));
+    unused_notice->setWordWrap(true);
+    unused_notice->setFrameShape(QFrame::StyledPanel);
+    unused_notice->setContentsMargins(8, 6, 8, 6);
+    layout->addWidget(unused_notice, 0);
+  }
   layout->addWidget(create_appearance_header(linux_group));
   auto* linux_window_tabs = new QTabWidget(linux_group);
   linux_window_tabs->setObjectName(QStringLiteral("rendererWindowAppearanceTabs"));
