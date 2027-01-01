@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import unittest
 
+from tools.release import debian_runtime_depends
+
 
 SUPPORTED_PLATFORMS = ("linux", "macos", "windows")
 MOBILE_PLATFORMS = ("android", "ios")
@@ -535,6 +537,63 @@ class ReleaseWorkflowContractTest(unittest.TestCase):
             'runtime="$(pwd)/../dist/zenz/linux/runtime/llama-server"',
             linux,
         )
+
+    def test_debian_package_accepts_renamed_qt6_runtime_packages(self) -> None:
+        deb = (self.repository / "scripts/package_mozkey_linux_deb").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("tools/release/debian_runtime_depends.py", deb)
+        self.assertLess(
+            deb.index("dpkg-shlibdeps -O"),
+            deb.index("tools/release/debian_runtime_depends.py"),
+        )
+        self.assertLess(
+            deb.index("tools/release/debian_runtime_depends.py"),
+            deb.index("Depends: fcitx5 (>= 5.1.0), ${depends}"),
+        )
+
+        # The Depends line dpkg-shlibdeps produced for v0.11.0 on Ubuntu
+        # 24.04. Ubuntu 25.04 and later have no libqt6gui6t64 or
+        # libqt6widgets6t64 package and nothing provides those names.
+        built_on_ubuntu_2404 = (
+            "libc6 (>= 2.38), libfcitx5config6 (>= 5.1.7), "
+            "libfcitx5core7 (>= 5.1.7), libfcitx5utils2 (>= 5.1.7), "
+            "libgcc-s1 (>= 3.4), libqt6core6t64 (>= 6.4.0), "
+            "libqt6gui6t64 (>= 6.1.2), libqt6widgets6t64 (>= 6.3.0), "
+            "libstdc++6 (>= 13.1)"
+        )
+        self.assertEqual(
+            debian_runtime_depends.accept_renamed_qt6_packages(
+                built_on_ubuntu_2404
+            ),
+            "libc6 (>= 2.38), libfcitx5config6 (>= 5.1.7), "
+            "libfcitx5core7 (>= 5.1.7), libfcitx5utils2 (>= 5.1.7), "
+            "libgcc-s1 (>= 3.4), "
+            "libqt6core6t64 (>= 6.4.0) | libqt6core6 (>= 6.4.0), "
+            "libqt6gui6t64 (>= 6.1.2) | libqt6gui6 (>= 6.1.2), "
+            "libqt6widgets6t64 (>= 6.3.0) | libqt6widgets6 (>= 6.3.0), "
+            "libstdc++6 (>= 13.1)",
+        )
+        # Already portable fields, unversioned terms and other t64 packages
+        # are left alone, and applying the rewrite twice changes nothing.
+        for unchanged in (
+            "libqt6gui6 (>= 6.1.2), libc6 (>= 2.38)",
+            "libqt6gui6t64 (>= 6.1.2) | libqt6gui6 (>= 6.1.2)",
+            "libssl3t64 (>= 3.0.0), libglib2.0-0t64",
+        ):
+            self.assertEqual(
+                debian_runtime_depends.accept_renamed_qt6_packages(unchanged),
+                unchanged,
+            )
+        self.assertEqual(
+            debian_runtime_depends.accept_renamed_qt6_packages(
+                "libqt6dbus6t64"
+            ),
+            "libqt6dbus6t64 | libqt6dbus6",
+        )
+        for malformed in ("", "libc6,, libgcc-s1", "libc6 |", "Bad_Name"):
+            with self.assertRaises(debian_runtime_depends.DependsError):
+                debian_runtime_depends.accept_renamed_qt6_packages(malformed)
 
     def test_linux_release_build_inputs_use_fixed_snapshots(self) -> None:
         linux = self._platform_workflow("linux")

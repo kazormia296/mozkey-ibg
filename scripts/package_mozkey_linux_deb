@@ -92,6 +92,15 @@ if [ -z "${depends}" ]; then
   echo "dpkg-shlibdeps returned no runtime dependencies" >&2
   exit 1
 fi
+# Ubuntu 24.04 names some Qt 6 libraries libqt6*t64; Ubuntu 25.04 and later
+# dropped that suffix again. Accept either name so one package installs on
+# both.
+depends="$(python3 \
+  "${repository_root}/tools/release/debian_runtime_depends.py" "${depends}")"
+if [ -z "${depends}" ]; then
+  echo "runtime dependency normalization returned nothing" >&2
+  exit 1
+fi
 installed_size="$(du -sk "${stage_dir}/usr" | awk '{print $1}')"
 cat > "${stage_dir}/DEBIAN/control" <<EOF
 Package: mozkey-ibg
